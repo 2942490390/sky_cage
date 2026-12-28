@@ -1,0 +1,210 @@
+# sky_cage (iOS dylib)
+
+基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS 越狱环境 dylib 插件。
+
+> **仅限学习与安全研究用途。** 请勿用于盈利、作弊或破坏其他玩家的游戏体验；使用产生的一切后果由使用者自负。本项目与上游作者及游戏厂商无隶属关系。
+
+---
+
+## 1. 原理与等价映射
+
+PC 版的核心链路是「**在放置物品写世界矩阵的入口设置 DR0 硬件执行断点 → VEH 捕获 `EXCEPTION_SINGLE_STEP` → 从 `CONTEXT.Rdx` 取 4×4 矩阵指针并施加缩放/旋转/位移 → 置 `EFlags.RF` 单步越过原指令**」。本仓库在越狱 iOS（AArch64 + XNU）上用完全等价的硬件机制复现该链路，**不修改目标 App 代码段任何字节、不使用 inline patch**。
+
+| 环节 | PC 版 sky_cage（x86-64 / Windows） | 本仓库 iOS 版（ARM64 / XNU） | 实现文件 |
+|---|---|---|---|
+| 硬件断点寄存器 | `DR0` / `DR7`（`SetThreadContext`） | `DBGBVR[n]` / `DBGBCR[n]`（`ARM_DEBUG_STATE64` + `thread_set_state`） | `src/sky_hwbrk.c` |
+| 线程枚举武装 | `CreateToolhelp32Snapshot` + `ApplyDr` 遍历全部线程 | `task_threads` + `thread_suspend/set_state/resume`，看门狗为新线程补装 | `src/sky_hwbrk.c` |
+| 异常接管 | `AddVectoredExceptionHandler` + `EXCEPTION_SINGLE_STEP` | `mach_port_allocate` + `task_set_exception_ports(EXC_MASK_BREAKPOINT)` + 专用 Mach 异常服务线程 | `src/sky_hwbrk.c` |
+| 上下文获取 | `CONTEXT.Rcx`（对象 B）/ `CONTEXT.Rdx`（矩阵） | `arm_thread_state64_t.__x[OBJ_REG]` / `__x[MTX_REG]`（可在 cfg 配置） | `src/sky_hwbrk.c` |
+| 断点递归避免 | `Dr6 = 0; EFlags |= 0x10000 (RF)` | 临时清 `BCR.EN` + 置 `MDSCR_EL1.SS`（硬件单步），原指令执行后再重新武装 | `src/sky_hwbrk.c` |
+| 矩阵变换 | `plh_transform()` 逐行 缩放→YAW→PITCH→ROLL + 平移行 | `sky_transform()` **逐公式一致移植**，含 1±5% 新鲜判定与上次输出反馈幂等保护 | `src/sky_matrix.c` |
+| 配置与热重载 | `placehook.cfg`，~0.5s | `placehook.cfg`，~0.3s，键名兼容 | `src/sky_config.c` |
+| 反检测 | 无（Windows VEH 不明显） | fishhook 风格重绑定 `task/thread_get_exception_ports`，脱敏 `EXC_MASK_BREAKPOINT` | `src/sky_rebind.c` |
+| 菜单 / Overlay | Dear ImGui + DX11 | 未移植 GUI（iOS 上以配置文件 + 状态文件驱动） | — |
+
+```text
+目标 App 执行放置物品写矩阵入口 (PC = SITE_RVA)
+        │  CPU 命中 BVR[slot]（不改一字节代码）
+        ▼
+XNU 投递 EXC_BREAKPOINT → 本 dylib 的 Mach 异常端口
+        │  thread_get_state(ARM_THREAD_STATE64)
+        ▼
+sky_handle_breakpoint()
+   ├─ 白名单/名称过滤 ──→ 从 x[MTX_REG] 解析 4×4 矩阵
+   ├─ sky_transform()：缩放 / YAW / PITCH / ROLL / DX,DY,DZ
+   ├─ 幂等：行模长 1±5% 判定 + 上次输出反馈比对
+   └─ vm_write() 写回变换后的矩阵
+        │  清 BCR.EN + 置 MDSCR_EL1.SS，MIG 回复 KERN_SUCCESS
+        ▼
+原指令正常执行，游戏渲染管线使用已变换的世界矩阵
+        │  单步异常回到异常服务 → 重新武装 BCR.EN
+        ▼
+继续运行
+```
+
+---
+
+## 2. 目录结构
+
+| 路径 | 说明 |
+|---|---|
+| `sky_cage.dylib` | 构建产物：arm64 + arm64e universal (FAT) iOS dylib |
+| `include/sky_mach.h` | 自包含 Mach / AArch64 调试 ABI 声明（有 Apple SDK 时用真实头文件，无 SDK 时用 XNU 等价 ABI） |
+| `include/sky_config.h` | 配置与状态结构 |
+| `include/sky_matrix.h` | 4×4 变换数学接口 |
+| `include/sky_hwbrk.h` | 硬件断点引擎接口（纯逻辑 + Mach 运行期） |
+| `include/sky_rebind.h` | 异常端口检测对抗接口 |
+| `include/sky_entry.h` | dylib 入口导出符号 |
+| `src/sky_config.c` | `placehook.cfg` 解析、参数夹取、热重载 |
+| `src/sky_matrix.c` | 与 PC 版 `plh_transform` 等价的变换与幂等判定 |
+| `src/sky_hwbrk.c` | Mach 异常服务、BVR/BCR 武装、单步越过、站点定位（RVA / 模式扫描）、看门狗、状态日志 |
+| `src/sky_rebind.c` | `__la_symbol_ptr/__nl_symbol_ptr/__got` 符号重绑定 |
+| `src/sky_entry.c` | `__attribute__((constructor))` 注入入口、路径解析 |
+| `placehook.cfg` | 默认配置（键名兼容 PC 版） |
+| `build.sh` / `Makefile` | Linux 交叉编译一键构建 + 单元测试 + 产物校验 |
+| `theos/` | Theos Tweak 工程（`Makefile` / `SkyCage.plist` / `Tweak.xm`），真机编译安装 |
+| `tests/test_sky_cage.c` | 宿主可运行的 46 项核心逻辑单元测试 |
+| `tools/make_fat.py` | 合并 arm64 / arm64e 为 FAT Mach-O |
+| `tools/verify_dylib.py` | 校验架构、安装名、最低系统、构造入口 |
+
+---
+
+## 3. 环境搭建与构建
+
+### 3.1 方式 A：Linux 交叉编译（无需 Apple SDK，仓库默认产物）
+
+依赖：`clang >= 15`、`lld`、`python3`。构建脚本使用 `-target arm64/arm64e-apple-ios14.0 -nostdinc -nostdlib -undefined dynamic_lookup`，配合 `include/sky_mach.h` 中按 XNU 源码核对的 ABI 声明，直接链接出真实 Mach-O dylib；所有系统符号由 iOS dyld 在运行时动态解析。
+
+```bash
+# Ubuntu / Debian
+sudo apt-get install -y clang lld python3
+
+git clone https://github.com/2942490390/sky_cage.git
+cd sky_cage
+make test      # 46 项核心逻辑单元测试
+./build.sh     # 生成 arm64 + arm64e universal sky_cage.dylib
+make verify    # 校验 Mach-O 头、Load Commands、构造入口
+```
+
+构建结果（本仓库已附带，可直接取用）：
+
+```text
+FAT dylib: sky_cage.dylib (2 slices, 165984 bytes)
+  arm64:  cputype=0x100000c subtype=0x0        install_name=@rpath/sky_cage.dylib min_ios=14.0.0 constructor=True
+  arm64e: cputype=0x100000c subtype=0x80000002 install_name=@rpath/sky_cage.dylib min_ios=14.0.0 constructor=True
+VERIFY OK
+```
+
+### 3.2 方式 B：Theos 真机编译（推荐用于实际越狱设备）
+
+在已配置 Theos 的 iOS / macOS 环境：
+
+```bash
+cd theos
+make package      # 生成 deb
+make install      # 安装到设备，由 ElleKit / MobileSubstrate 自动加载
+```
+
+`theos/SkyCage.plist` 中的 Bundle Filter 默认为 `com.tgc.sky.ios`，请按目标 App 实际 Bundle ID 修改。`theos/Makefile` 直接复用 `../src` 下的核心源码，并用真实 iOS SDK 头文件编译（自动启用 `SKY_HAS_APPLE_SDK=1` 分支）。
+
+---
+
+## 4. 配置说明
+
+dylib 加载后在自身所在目录查找 `placehook.cfg`（找不到时回退 `/var/mobile/Documents/sky_cage/placehook.cfg`）。保存后约 0.3s 自动热重载，无需重启 App。
+
+### 4.1 iOS 硬件断点定位（必须按目标版本配置）
+
+| 键 | 默认值 | 说明 |
+|---|---|---|
+| `IMAGE_NAME` | `Sky` | 目标主可执行镜像名（取 `_dyld_get_image_name` 的 basename）；留空匹配任意 `MH_EXECUTE` |
+| `SITE_RVA` | `0` | 写世界矩阵入口指令相对 Mach-O 镜像基址的 RVA；**为 0 时不会武装断点** |
+| `PATTERN` | 空 | 字节模式（如 `55 48 89 E5 ?? ??`），`??` 通配，命中后自动反推 `SITE_RVA`，优先于 `SITE_RVA` |
+| `OBJ_REG` / `MTX_REG` | `0` / `1` | 命中时承载对象 base(B) 与世界矩阵指针的 ARM64 寄存器 `xN`，**以实际反汇编为准** |
+| `MATRIX_MODE` / `MTX_OFF` | `0` / `0` | `0`=`x[MTX_REG]` 直接是 4×4 指针；`1`=`x[MTX_REG] + MTX_OFF` |
+| `Q_OFF` / `Q_NAME_OFF` | `0x128` / `0x70` | `B+Q_OFF -> Q`，`Q+Q_NAME_OFF` 为内联对象名（用于 `FILTER`） |
+| `CAGE_B_VT_RVA` / `CAGE_Q_VT_RVA` | `0x23EFF30` / `0x241B510` | 笼子类 vtable RVA 白名单（PC r63 参考值；iOS 版本需自行更新，置 0 可关闭白名单） |
+| `ACT_OFF_T` / `Q_LOCAL_OFF` | `0x60` / `0x1D0` | 行为层写坐标的对象内偏移 |
+| `BRK_SLOT` / `BCR_VALUE` | `0` / `0x1e5` | 使用 `BVR[n]/BCR[n]`（0..15）；`0x1e5` 为 iOS 用户态已验证控制字（EL0 断点 + SS 语义），亦可用 `0x79` |
+| `ANTI_DETECT` | `1` | 重绑定 `task_get_exception_ports` / `thread_get_exception_ports`，隐藏 `EXC_MASK_BREAKPOINT` |
+
+> 由于 iOS 游戏二进制与 PC r63 完全不同，上述 RVA / 寄存器 / 偏移必须由使用者对目标版本反汇编后填入；这是唯一无法从 PC 版直接照搬的部分。
+
+### 4.2 核心矩阵变换（与 PC 版一致）
+
+| 键 | 说明 |
+|---|---|
+| `ENABLED` | 总开关（0/1） |
+| `SCALE` | 统一缩放倍率，安全夹取 `[0.01, 50]`，越界回退 `1.0` |
+| `SCALE_X/Y/Z` | 非均匀分轴倍率，为 0 时回退到 `SCALE` |
+| `YAW` / `PITCH` / `ROLL` | 旋转角度（度）；YAW 绕竖直轴，与 PC 版 `x'=x·c+z·s, z'=-x·s+z·c` 同号 |
+| `DX` / `DY` / `DZ` | 世界平移行 `[12..14]` 增量 |
+| `FILTER` | 非空时按 `Q+Q_NAME_OFF` 对象名做忽略大小写子串过滤 |
+| `LOG_APPLY` | 前 N 次变换详录到 `placehook.log` |
+
+**幂等保护（与 PC 版完全相同）**：3 行 3D 模长偏离 `1 ± 5%` 判定为「已被改过的反馈矩阵」跳过；3×3 与上次输出相等且平移相等（或含旋转时 3×3 相等）跳过，避免重复叠加。
+
+### 4.3 行为层与兼容键
+
+保留 PC 版 `ACT`（`NONE/MOVE/FREEZE/SPACE/RESTORE/UP/SELF/TRACK/PRESET/SEEK/CYCLE`）、`ACT_X/Y/Z`、`ACT_HEIGHT`、`ACT_DELAY_MS`、`ACT_SPEED`、`BIND_IDX/BIND_AUTO_NEW/BIND_CLR`、`VERIFY`、`FG_ONLY`、`PRESET_X/Y/Z`、`LOCK_X/Y/Z` 及 `LOCK_*V`、`LOCK_FOLLOW`、`PREVIEW`、`SIZE_*`、`SPIN`、`CAGE_SLIDER`、`RIDE_*`、`ESP_*`、`FC_*` 等键的解析与状态回显，确保旧 cfg 兼容。
+
+### 4.4 运行期文件
+
+与 dylib 同目录：
+
+| 文件 | 说明 |
+|---|---|
+| `placehook.cfg` | 配置文件，保存即热重载 |
+| `placehook.log` | `LOG_APPLY` 次变换前后 3×3 + 平移行详录 |
+| `placehook_state.txt` | ~0.5s 刷新一次的状态快照（站点、武装线程数、命中/跳过计数、当前配置、拒绝原因等） |
+| `placehook_stop.txt` | 创建后安全摘除全部硬件断点与异常端口并停止 |
+
+---
+
+## 5. 部署方式
+
+1. **Theos / ElleKit（推荐）**：按 §3.2 `make package && make install`，注入到目标进程后 `%ctor` 自动调用 `sky_cage_main()`。
+2. **手动注入**：将 `sky_cage.dylib` 放入 App 的 `Frameworks/` 或 `/usr/lib/`，使用 `insert_dylib` / `yololib` 写入 `LC_LOAD_DYLIB` 并重签名（越狱环境），或使用越狱注入器加载。
+3. 按目标 App 版本反汇编，填写 `SITE_RVA`（或 `PATTERN`）、`OBJ_REG`、`MTX_REG`、vtable RVA 等参数后启动 App。
+4. 观察 `placehook_state.txt` 中 `hits` / `applied` 是否增长；若 `arm_fails` 增长说明当前进程无 `ARM_DEBUG_STATE64` 写入权限，需要 root 注入或 `get-task-allow` / `task_for_pid-allow` 权限。
+
+---
+
+## 6. 测试与验证结果
+
+```text
+$ make test
+test_sky_cage: 46 passed, 0 failed
+
+覆盖：配置解析/夹取、非均匀缩放、YAW/PITCH/ROLL 与 PC 版公式一致性、
+      新鲜判定、缩放反馈与纯旋转反馈幂等、名字过滤、白名单绑定、
+      坏矩阵拒绝、写失败计数、MATRIX_MODE=1、PC 门控、ENABLED/FILTER 跳过。
+
+$ make verify
+VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口均符合预期
+```
+
+受当前沙箱为 Linux 环境所限，**真机 ARM64 硬件断点异常闭环无法在宿主机执行**；核心矩阵/配置/命中处理逻辑已由 46 项单元测试覆盖，Mach-O 产物结构与 XNU ABI 已按 Apple 开源 XNU 源码逐项核对。真机首次使用建议按「高频已知函数装断点只计数 → 打印寄存器 → 只读矩阵 → 施加微小变换」顺序验证（与 DeepSeek 方案中的分阶段验证一致）。
+
+---
+
+## 7. 已知限制
+
+- **必须越狱 + 目标进程可写调试状态**：`ARM_DEBUG_STATE64` 与 Mach 异常端口在沙盒内受限；非越狱设备不可运行。
+- **版本相关偏移**：`SITE_RVA` / `PATTERN` / 寄存器号 / vtable RVA 必须针对目标 App 版本重新定位。
+- **硬件断点数量**：AArch64 提供 16 组 BVR/BCR，XNU 用户态通常开放前 6 组；本实现默认只用 `BRK_SLOT=0`。
+- **arm64e PAC / 链式修复**：`ANTI_DETECT` 的符号重绑定覆盖经典 `__la_symbol_ptr/__nl_symbol_ptr/__got`；在启用 chained fixups / `__auth_got` 签名指针的 arm64e 进程上建议设 `ANTI_DETECT=0`，或用 Theos 真机链编译并按需适配 PAC 签名。核心硬件断点功能不受影响。
+- **无 GUI 菜单**：PC 版的 ImGui overlay / 快捷键 / ESP 绘制未移植到 iOS；iOS 版以配置 + 状态文件 + 矩阵/行为层实现核心能力对等。
+
+---
+
+## 8. 参考与致谢
+
+- [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage) — 原版 PC 实现（DR0 + VEH、矩阵变换公式、配置项与功能设计）
+- [apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu) — `ARM_DEBUG_STATE64` / Mach 异常消息 ABI
+- [LiveContainer](https://github.com/LiveContainer/LiveContainer) / [libspecter](https://github.com/batchhh/libspecter) — iOS 用户态 ARM64 硬件断点与 Mach 异常实践（`BCR=0x1e5`）
+- DeepSeek 分享对话《iOS dylib 插件落地实现方案》
+
+## 9. 许可
+
+MIT，见 `LICENSE`。

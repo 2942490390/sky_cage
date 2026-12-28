@@ -1,0 +1,14 @@
+# build artifacts
+build/
+*.dylib
+*.deb
+*.o
+
+# runtime artifacts
+placehook.log
+placehook_state.txt
+placehook_stop.txt
+
+# editor / system
+.vscode/
+.DS_Store

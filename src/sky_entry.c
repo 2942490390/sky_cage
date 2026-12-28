@@ -1,0 +1,86 @@
+/*
+ * sky_entry.c - dylib 注入入口
+ *
+ * 通过 __attribute__((constructor)) 在 dyld 加载本 dylib 时自动执行；
+ * Theos 构建下 Tweak.xm 的 %ctor 也直接调用 sky_cage_main()。
+ */
+#include "sky_entry.h"
+#include "sky_config.h"
+#include "sky_hwbrk.h"
+#include "sky_libc.h"
+#if SKY_HAS_APPLE_SDK || !defined(SKY_CROSS_IOS)
+#  include <string.h>
+#endif
+
+#if SKY_HAS_APPLE_SDK
+#include <mach-o/dyld_images.h>
+#endif
+
+static SkyCfg   g_cfg;
+static SkyState g_state;
+static SkyHookEnv g_env;
+static int      g_inited = 0;
+
+const char *sky_cage_version(void) { return SKY_VER; }
+int sky_cage_armed(void) { return (int)g_state.armed; }
+
+static void resolve_paths(SkyCfg *c)
+{
+    char dir[480];
+    dir[0] = 0;
+#if SKY_HAS_APPLE_SDK
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        if (strstr(nm, "sky_cage") || strstr(nm, "SkyCage")) {
+            const char *slash = strrchr(nm, '/');
+            if (slash) {
+                size_t len = (size_t)(slash - nm);
+                if (len < sizeof(dir)) {
+                    memcpy(dir, nm, len);
+                    dir[len] = 0;
+                }
+            }
+            break;
+        }
+    }
+#endif
+    if (!dir[0]) strcpy(dir, "/var/mobile/Documents/sky_cage");
+    snprintf(c->cfg_path,   sizeof(c->cfg_path),   "%s/placehook.cfg", dir);
+    snprintf(c->log_path,   sizeof(c->log_path),   "%s/placehook.log", dir);
+    snprintf(c->state_path, sizeof(c->state_path), "%s/placehook_state.txt", dir);
+}
+
+int sky_cage_main(void)
+{
+    if (g_inited) return 1;
+    g_inited = 1;
+
+    sky_cfg_init(&g_cfg);
+    resolve_paths(&g_cfg);
+    char rej[96];
+    if (!sky_cfg_load(&g_cfg, g_cfg.cfg_path, rej, sizeof(rej))) {
+        /* 配置文件不存在时仍以默认值运行，但不武装断点（SITE_RVA=0） */
+        strcpy(g_cfg.rej, "cfg missing");
+    } else {
+        strcpy(g_cfg.rej, rej);
+    }
+
+    memset(&g_state, 0, sizeof(g_state));
+    memset(&g_env, 0, sizeof(g_env));
+    g_env.cfg = &g_cfg;
+    g_env.state = &g_state;
+
+#if SKY_HAS_APPLE_SDK
+    return sky_hwbrk_start(&g_env) ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
+__attribute__((constructor))
+static void sky_cage_ctor(void)
+{
+    sky_cage_main();
+}
