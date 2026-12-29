@@ -86,14 +86,18 @@ make test      # 46 项核心逻辑单元测试
 make verify    # 校验 Mach-O 头、Load Commands、构造入口
 ```
 
-构建结果（本仓库已附带，可直接取用）：
+构建结果（本仓库已附带，可直接取用；两个切片均已 **ad-hoc 代码签名**）：
 
 ```text
-FAT dylib: sky_cage.dylib (2 slices, 165984 bytes)
-  arm64:  cputype=0x100000c subtype=0x0        install_name=@rpath/sky_cage.dylib min_ios=14.0.0 constructor=True
-  arm64e: cputype=0x100000c subtype=0x80000002 install_name=@rpath/sky_cage.dylib min_ios=14.0.0 constructor=True
+FAT dylib: sky_cage.dylib (2 slices, 168779 bytes)
+  arm64:  cputype=0x100000c subtype=0x0 install_name=@rpath/sky_cage.dylib min_ios=14.0.0
+          constructor=True sig=ad-hoc(sky_cage.dylib, 17 pages, 69632B)
+  arm64e: cputype=0x100000c subtype=0x2 install_name=@rpath/sky_cage.dylib min_ios=14.0.0
+          constructor=True sig=ad-hoc(sky_cage.dylib, 17 pages, 69632B)
 VERIFY OK
 ```
+
+`tools/sign_adhoc.py` 依据 XNU `osfmk/kern/cs_blobs.h` 生成 `LC_CODE_SIGNATURE` + `CS_CodeDirectory`（SHA-256 逐页哈希 + 空 CMS BlobWrapper），等价于设备上的 `ldid -S` / `codesign -s -`，无需 Apple SDK 或开发者证书。
 
 ### 3.2 方式 B：Theos 真机编译（推荐用于实际越狱设备）
 
@@ -170,6 +174,20 @@ dylib 加载后在自身所在目录查找 `placehook.cfg`（找不到时回退 
 
 ---
 
+### 5.1 排错：OSStatus -67048 / 代码签名错误
+
+`-67048` 属于 Apple Code Signing Services 错误域（`errSecCSInternalError`），常见于 dyld/AMFI 加载 **未签名或签名结构不合法** 的 dylib 时。本仓库 v1.3.54-ios 构建产物已内置 ad-hoc 签名，正常可直接 `dlopen`；若自行编译或仍遇签名报错，按以下顺序排查：
+
+1. **确认签名存在**：设备上执行 `codesign -dv --verbose=2 sky_cage.dylib`，应看到 `flags=0x2(adhoc)`、`Signature size=843` 与 `CodeDirectory v=20400`。
+2. **本地重新签名**：
+   ```bash
+   ldid -S sky_cage.dylib          # 越狱设备
+   # 或 macOS: codesign -f -s - sky_cage.dylib
+   ```
+3. **确认没有破坏签名**：任何对 Mach-O 的修改（`install_name_tool`、`insert_dylib`、手工改 cpusubtype）都会使签名失效，修改后必须重新签名。
+4. **库校验（Library Validation）**：若宿主 App 带 `CS_REQUIRE_LV` 且未由越狱环境绕过，则只允许加载 Apple 平台库或**同 Team ID** 的 dylib；ad-hoc 签名没有 Team ID，此时需要用与目标 App 相同证书签名，或关闭宿主库校验。
+5. **架构匹配**：本产物为 `arm64 + arm64e` 通用二进制；arm64e 切片设为 `CPU_SUBTYPE_ARM64E(2)`（不含 PTRAUTH ABI 标志 `0x80000000`），避免 dyld 按 PAC ABI 严格校验时拒绝。
+
 ## 6. 测试与验证结果
 
 ```text
@@ -181,7 +199,7 @@ test_sky_cage: 46 passed, 0 failed
       坏矩阵拒绝、写失败计数、MATRIX_MODE=1、PC 门控、ENABLED/FILTER 跳过。
 
 $ make verify
-VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口均符合预期
+VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/签名页哈希均符合预期
 ```
 
 受当前沙箱为 Linux 环境所限，**真机 ARM64 硬件断点异常闭环无法在宿主机执行**；核心矩阵/配置/命中处理逻辑已由 46 项单元测试覆盖，Mach-O 产物结构与 XNU ABI 已按 Apple 开源 XNU 源码逐项核对。真机首次使用建议按「高频已知函数装断点只计数 → 打印寄存器 → 只读矩阵 → 施加微小变换」顺序验证（与 DeepSeek 方案中的分阶段验证一致）。

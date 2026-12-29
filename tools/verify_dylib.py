@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """校验生成的 sky_cage.dylib：FAT 架构、Mach-O 头、Load Commands、构造入口、外部符号。"""
+import hashlib
 import struct
 import sys
 from pathlib import Path
@@ -11,7 +12,11 @@ LC_ID_DYLIB = 0xD
 LC_LOAD_DYLIB = 0xC
 LC_BUILD_VERSION = 0x32
 LC_SEGMENT_64 = 0x19
+LC_CODE_SIGNATURE = 0x1D
 PLATFORM_IOS = 2
+CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+CS_ADHOC = 0x2
 
 ALLOWED_UNDEFS = {
     "_mach_task_self", "_mach_port_allocate", "_mach_port_insert_right", "_mach_msg",
@@ -42,6 +47,7 @@ def check_slice(data, label, errors):
     has_build = False
     minos = None
     has_init = False
+    cs_dataoff = cs_datasize = None
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<II", data, off)
         if cmd == LC_ID_DYLIB:
@@ -49,6 +55,8 @@ def check_slice(data, label, errors):
             id_name = data[off + nameoff:off + cmdsize].split(b"\x00", 1)[0].decode()
         elif cmd == LC_LOAD_DYLIB:
             errors.append(f"{label}: unexpected LC_LOAD_DYLIB dependency")
+        elif cmd == LC_CODE_SIGNATURE:
+            cs_dataoff, cs_datasize = struct.unpack_from("<II", data, off + 8)
         elif cmd == LC_BUILD_VERSION:
             has_build = True
             platform, minos_i, sdk_i = struct.unpack_from("<III", data, off + 8)
@@ -71,7 +79,36 @@ def check_slice(data, label, errors):
         errors.append(f"{label}: missing LC_BUILD_VERSION")
     if not has_init:
         errors.append(f"{label}: missing __mod_init_func constructor")
-    print(f"  {label}: install_name={id_name} min_ios={minos} constructor={has_init}")
+
+    # 校验 ad-hoc 代码签名（LC_CODE_SIGNATURE + CodeDirectory + 逐页 SHA-256）
+    signing = "MISSING"
+    if cs_dataoff is None:
+        errors.append(f"{label}: missing LC_CODE_SIGNATURE (iOS 会因未签名拒绝加载)")
+    else:
+        blob = data[cs_dataoff:cs_dataoff + cs_datasize]
+        if len(blob) < 28 or struct.unpack_from(">I", blob, 0)[0] != CSMAGIC_EMBEDDED_SIGNATURE:
+            errors.append(f"{label}: invalid embedded signature SuperBlob")
+        else:
+            cd_off = struct.unpack_from(">II", blob, 12)[1]
+            cd = blob[cd_off:]
+            (cdmagic, cdlen, version, flags, hashoff, identoff,
+             nspecial, ncode, codelimit) = struct.unpack_from("<IIIIIIIII", cd, 0)
+            if cdmagic != CSMAGIC_CODEDIRECTORY or not (flags & CS_ADHOC):
+                errors.append(f"{label}: CodeDirectory invalid or not ad-hoc signed")
+            elif cd[37] != 2 or cd[39] != 12:
+                errors.append(f"{label}: unexpected hashType/pageSize")
+            else:
+                bad = 0
+                for s in range(ncode):
+                    page = bytes(data[s * 4096:(s + 1) * 4096]).ljust(4096, b"\x00")
+                    if hashlib.sha256(page).digest() != cd[hashoff + (nspecial + s) * 32:
+                                                           hashoff + (nspecial + s + 1) * 32]:
+                        bad += 1
+                if bad:
+                    errors.append(f"{label}: {bad}/{ncode} CodeDirectory page hashes invalid")
+                sigident = cd[identoff:hashoff].rstrip(b"\x00").decode(errors="replace")
+                signing = f"ad-hoc({sigident}, {ncode} pages, {codelimit}B)"
+    print(f"  {label}: install_name={id_name} min_ios={minos} constructor={has_init} sig={signing}")
 
 
 def main():

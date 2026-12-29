@@ -22,10 +22,7 @@ def main():
         if data[:4] != b"\xcf\xfa\xed\xfe":  # MH_MAGIC_64 little endian
             raise RuntimeError(f"{arg} is not a little-endian Mach-O 64 slice")
         cputype, cpusubtype = struct.unpack_from("<II", data, 4)
-        # lld 对 arm64e 目标默认写 subtype=0；按 Apple ABI 补 CPU_SUBTYPE_ARM64E|PTRAUTH_ABI
-        if "arm64e" in arg:
-            cpusubtype = 0x80000002
-            struct.pack_into("<I", data, 4, cpusubtype)
+        # cpusubtype 由 sign_adhoc.py --subtype 在签名前写入，此处不得再改动切片字节（会破坏签名哈希）
         slices.append((cputype, cpusubtype, bytes(data)))
 
     header_size = 8 + 20 * len(slices)

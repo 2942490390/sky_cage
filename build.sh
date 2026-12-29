@@ -27,7 +27,10 @@ build_slice() {
 
 mkdir -p "$BUILD/arm64" "$BUILD/arm64e"
 build_slice arm64  "$BUILD/arm64/sky_cage.dylib"
+python3 "$ROOT/tools/sign_adhoc.py" "$BUILD/arm64/sky_cage.dylib" --identifier sky_cage.dylib
 if build_slice arm64e "$BUILD/arm64e/sky_cage.dylib" 2>"$BUILD/arm64e.err"; then
+    python3 "$ROOT/tools/sign_adhoc.py" "$BUILD/arm64e/sky_cage.dylib" \
+        --identifier sky_cage.dylib --subtype 2
     python3 "$ROOT/tools/make_fat.py" "$ROOT/sky_cage.dylib" \
         "$BUILD/arm64/sky_cage.dylib" "$BUILD/arm64e/sky_cage.dylib"
 else
@@ -37,3 +40,4 @@ fi
 
 echo "[*] 产物：$ROOT/sky_cage.dylib"
 file "$ROOT/sky_cage.dylib"
+python3 "$ROOT/tools/verify_dylib.py" "$ROOT/sky_cage.dylib"
