@@ -136,6 +136,7 @@ typedef struct {
 void sky_cfg_init(SkyCfg *c);           /* 填充默认值（等价于 PC 版 cfg_default） */
 int  sky_cfg_load(SkyCfg *c, const char *path, char *rej, size_t rejsz);
 int  sky_cfg_reload_if_changed(SkyCfg *c, uint64_t *gen);
+int  sky_cfg_save(const SkyCfg *c, const char *path);
 const char *sky_act_name(int act);
 
 #endif /* SKY_CONFIG_H */

@@ -1,0 +1,420 @@
+/*
+ * sky_ui.c - iOS 悬浮球 + 参数面板
+ *
+ * 纯 C 通过 Objective-C 运行时直接驱动 UIKit（objc_msgSend），无需 Apple SDK、
+ * 无需 Objective-C 源码编译，因此 Linux 交叉编译链与 Theos 真机链均可直接构建。
+ *
+ * 特性：
+ *   - 可拖动悬浮球（点击展开/收起面板）
+ *   - 面板实时调节 ENABLED / SCALE / YAW / PITCH / ROLL / DX / DY / DZ
+ *   - 实时状态显示（armed / hits / applied / threads / scale）
+ *   - 保存配置到 placehook.cfg（0.3s 热重载）、恢复默认、隐藏面板
+ *   - 独立 UIWindow（windowLevel=3000），窗口非交互区域触摸穿透到游戏
+ */
+#ifndef _DEFAULT_SOURCE
+#  define _DEFAULT_SOURCE
+#endif
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+#include "sky_entry.h"
+#include "sky_config.h"
+#include "sky_ui.h"
+#include "sky_libc.h"
+
+/* ------------------------------------------------------------------ Objective-C 运行时 ABI */
+typedef struct objc_class *Class;
+typedef struct objc_object { Class isa; } *id;
+typedef struct objc_selector *SEL;
+typedef void (*IMP)(void);
+
+extern Class     objc_getClass(const char *);
+extern SEL       sel_registerName(const char *);
+extern void     *objc_msgSend;
+extern Class     objc_allocateClassPair(Class, const char *, unsigned long);
+extern int       class_addMethod(Class, SEL, IMP, const char *);
+extern void      objc_registerClassPair(Class);
+extern void     *dispatch_get_main_queue(void);
+extern void      dispatch_async_f(void *, void *, void (*)(void *));
+
+typedef struct { double x, y; } CGPoint;
+typedef struct { double width, height; } CGSize;
+typedef struct { CGPoint origin; CGSize size; } CGRect;
+
+static inline CGRect mkrect(double x, double y, double w, double h)
+{
+    CGRect r = {{x, y}, {w, h}};
+    return r;
+}
+static inline SEL S(const char *n) { return sel_registerName(n); }
+static inline Class C(const char *n) { return objc_getClass(n); }
+
+static inline id msg0(id o, const char *s) {
+    return ((id (*)(id, SEL))objc_msgSend)(o, S(s));
+}
+static inline id msg_cls(Class c, const char *s) {
+    return ((id (*)(Class, SEL))objc_msgSend)(c, S(s));
+}
+static inline id msg_rect(id o, const char *s, CGRect r) {
+    return ((id (*)(id, SEL, CGRect))objc_msgSend)(o, S(s), r);
+}
+static inline void vmsg1(id o, const char *s, id a) {
+    ((void (*)(id, SEL, id))objc_msgSend)(o, S(s), a);
+}
+static inline void vmsg_d(id o, const char *s, double a) {
+    ((void (*)(id, SEL, double))objc_msgSend)(o, S(s), a);
+}
+static inline void vmsg_i(id o, const char *s, long a) {
+    ((void (*)(id, SEL, long))objc_msgSend)(o, S(s), a);
+}
+static inline double dmsg0(id o, const char *s) {
+    return ((double (*)(id, SEL))objc_msgSend)(o, S(s));
+}
+static inline long lmsg0(id o, const char *s) {
+    return ((long (*)(id, SEL))objc_msgSend)(o, S(s));
+}
+static inline CGRect rectmsg0(id o, const char *s) {
+    return ((CGRect (*)(id, SEL))objc_msgSend)(o, S(s));
+}
+static inline id msg_rgb(double r, double g, double b, double a) {
+    Class uc = C("UIColor");
+    return ((id (*)(Class, SEL, double, double, double, double))objc_msgSend)(
+        uc, S("colorWithRed:green:blue:alpha:"), r, g, b, a);
+}
+static inline id str(const char *s) {
+    return ((id (*)(Class, SEL, const char *))objc_msgSend)(C("NSString"), S("stringWithUTF8String:"), s);
+}
+
+#define UIControlEventTouchUpInside (1UL << 6)
+#define UIControlEventValueChanged  (1UL << 12)
+#define UIWindowLevelAlert          2000.0
+
+/* ------------------------------------------------------------------ 控件标识 tag */
+enum {
+    TAG_ENABLED = 1,
+    TAG_SCALE, TAG_YAW, TAG_PITCH, TAG_ROLL,
+    TAG_DX, TAG_DY, TAG_DZ,
+    TAG_BTN_SAVE, TAG_BTN_RESET, TAG_BTN_HIDE
+};
+
+#define SKY_SLIDER_N 7
+static const struct { int tag; const char *label; } k_sliders[SKY_SLIDER_N] = {
+    {TAG_SCALE, "SCALE"}, {TAG_YAW, "YAW"}, {TAG_PITCH, "PITCH"}, {TAG_ROLL, "ROLL"},
+    {TAG_DX, "DX"}, {TAG_DY, "DY"}, {TAG_DZ, "DZ"}
+};
+
+static id g_window = NULL;
+static id g_ball = NULL;
+static id g_panel = NULL;
+static id g_status = NULL;
+static id g_controller = NULL;
+static id g_val_label[SKY_SLIDER_N];
+static id g_pan_ball = NULL;
+static id g_tap_ball = NULL;
+static id g_pan_panel = NULL;
+static int g_ui_ready = 0;
+static int g_panel_visible = 0;
+
+/* IMP：悬浮球拖动 */
+static void imp_pan_ball(id self, SEL _cmd, id gesture)
+{
+    (void)self; (void)_cmd;
+    if (!g_ball || !gesture) return;
+    CGPoint tr = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, S("translationInView:"), g_window);
+    CGPoint ctr = ((CGPoint (*)(id, SEL))objc_msgSend)(g_ball, S("center"));
+    ctr.x += tr.x; ctr.y += tr.y;
+    ((void (*)(id, SEL, CGPoint))objc_msgSend)(g_ball, S("setCenter:"), ctr);
+    ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(gesture, S("setTranslation:inView:"), (CGPoint){0, 0}, g_window);
+}
+
+/* IMP：面板标题栏拖动 */
+static void imp_pan_panel(id self, SEL _cmd, id gesture)
+{
+    (void)self; (void)_cmd;
+    if (!g_panel || !gesture) return;
+    CGPoint tr = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, S("translationInView:"), g_window);
+    CGPoint ctr = ((CGPoint (*)(id, SEL))objc_msgSend)(g_panel, S("center"));
+    ctr.x += tr.x; ctr.y += tr.y;
+    ((void (*)(id, SEL, CGPoint))objc_msgSend)(g_panel, S("setCenter:"), ctr);
+    ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(gesture, S("setTranslation:inView:"), (CGPoint){0, 0}, g_window);
+}
+
+/* IMP：点击悬浮球切换面板 */
+static void imp_tap_ball(id self, SEL _cmd, id gesture)
+{
+    (void)self; (void)_cmd; (void)gesture;
+    g_panel_visible = !g_panel_visible;
+    if (g_panel) ((void (*)(id, SEL, int))objc_msgSend)(g_panel, S("setHidden:"), g_panel_visible ? 0 : 1);
+}
+
+/* IMP：滑块变动 -> 更新内存配置与数值标签 */
+static void imp_slider(id self, SEL _cmd, id sender)
+{
+    (void)self; (void)_cmd;
+    SkyCfg *cfg = sky_cage_get_cfg();
+    if (!cfg || !sender) return;
+    long tag = lmsg0(sender, "tag");
+    double v = dmsg0(sender, "value");
+    switch (tag) {
+        case TAG_SCALE: cfg->scale = (float)v; break;
+        case TAG_YAW:   cfg->yaw   = (float)v; break;
+        case TAG_PITCH: cfg->pitch = (float)v; break;
+        case TAG_ROLL:  cfg->roll  = (float)v; break;
+        case TAG_DX:    cfg->dx    = (float)v; break;
+        case TAG_DY:    cfg->dy    = (float)v; break;
+        case TAG_DZ:    cfg->dz    = (float)v; break;
+        default: return;
+    }
+    for (int i = 0; i < SKY_SLIDER_N; i++) {
+        if (k_sliders[i].tag == tag && g_val_label[i]) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "%.2f", v);
+            vmsg1(g_val_label[i], "setText:", str(buf));
+        }
+    }
+}
+
+/* IMP：开关 ENABLED */
+static void imp_switch(id self, SEL _cmd, id sender)
+{
+    (void)self; (void)_cmd;
+    SkyCfg *cfg = sky_cage_get_cfg();
+    if (!cfg || !sender) return;
+    if (lmsg0(sender, "tag") == TAG_ENABLED) {
+        long on = ((long (*)(id, SEL))objc_msgSend)(sender, S("isOn"));
+        cfg->enabled = (on != 0);
+    }
+}
+
+/* IMP：按钮（保存 / 重置 / 隐藏） */
+static void imp_button(id self, SEL _cmd, id sender)
+{
+    (void)self; (void)_cmd;
+    SkyCfg *cfg = sky_cage_get_cfg();
+    if (!cfg || !sender) return;
+    long tag = lmsg0(sender, "tag");
+    if (tag == TAG_BTN_HIDE) {
+        g_panel_visible = 0;
+        if (g_panel) ((void (*)(id, SEL, int))objc_msgSend)(g_panel, S("setHidden:"), 1);
+    } else if (tag == TAG_BTN_RESET) {
+        cfg->scale = 1.0f;
+        cfg->yaw = cfg->pitch = cfg->roll = 0.0f;
+        cfg->dx = cfg->dy = cfg->dz = 0.0f;
+        for (int i = 0; i < SKY_SLIDER_N; i++) {
+            id slider = ((id (*)(id, SEL, long))objc_msgSend)(g_panel, S("viewWithTag:"), 100 + k_sliders[i].tag);
+            double v = 0.0;
+            if (k_sliders[i].tag == TAG_SCALE) v = 1.0;
+            if (slider) vmsg_d(slider, "setValue:", v);
+            if (g_val_label[i]) {
+                char buf[48]; snprintf(buf, sizeof(buf), "%.2f", v);
+                vmsg1(g_val_label[i], "setText:", str(buf));
+            }
+        }
+    } else if (tag == TAG_BTN_SAVE) {
+        sky_cfg_save(cfg, cfg->cfg_path);
+        if (g_status) vmsg1(g_status, "setText:", str("saved -> placehook.cfg"));
+    }
+}
+
+static id make_label(const char *text, double x, double y, double w, double h, double font)
+{
+    id lb = msg_rect(msg_cls(C("UILabel"), "alloc"), "initWithFrame:", mkrect(x, y, w, h));
+    vmsg1(lb, "setText:", str(text));
+    vmsg1(lb, "setFont:", ((id (*)(Class, SEL, double))objc_msgSend)(C("UIFont"), S("systemFontOfSize:"), font));
+    vmsg1(lb, "setTextColor:", msg_rgb(0.92, 0.95, 0.98, 1.0));
+    vmsg_i(lb, "setTextAlignment:", 1);
+    return lb;
+}
+
+static id make_slider(int tag, double x, double y, double w, double minv, double maxv, double val)
+{
+    id sl = msg_rect(msg_cls(C("UISlider"), "alloc"), "initWithFrame:", mkrect(x, y, w, 26));
+    vmsg_i(sl, "setTag:", 100 + tag);
+    vmsg_d(sl, "setMinimumValue:", minv);
+    vmsg_d(sl, "setMaximumValue:", maxv);
+    vmsg_d(sl, "setValue:", val);
+    ((void (*)(id, SEL, id, SEL, unsigned long))objc_msgSend)(
+        sl, S("addTarget:action:forControlEvents:"), g_controller,
+        S("sliderChanged:"), (unsigned long)UIControlEventValueChanged);
+    return sl;
+}
+
+static id make_button(const char *title, int tag, double x, double y, double w, double h)
+{
+    id btn = msg_rect(msg_cls(C("UIButton"), "alloc"), "initWithFrame:", mkrect(x, y, w, h));
+    ((void (*)(id, SEL, id, unsigned long))objc_msgSend)(btn, S("setTitle:forState:"), str(title), 0UL);
+    vmsg1(btn, "setBackgroundColor:", msg_rgb(0.16, 0.42, 0.34, 0.95));
+    vmsg1(btn, "setTitleColor:", msg_rgb(1.0, 1.0, 1.0, 1.0));
+    vmsg_i(btn, "setTag:", tag);
+    vmsg_d(msg0(btn, "layer"), "setCornerRadius:", 8.0);
+    ((void (*)(id, SEL, id, SEL, unsigned long))objc_msgSend)(
+        btn, S("addTarget:action:forControlEvents:"), g_controller,
+        S("buttonTapped:"), (unsigned long)UIControlEventTouchUpInside);
+    return btn;
+}
+
+static void build_ui(void *unused)
+{
+    (void)unused;
+    if (g_ui_ready) return;
+    Class cls_window = C("UIWindow"), cls_view = C("UIView"), cls_ns = C("NSObject");
+    if (!cls_window || !cls_view || !cls_ns) return;
+
+    /* 动态创建 target controller 类，挂上 IMP */
+    cls_ns = objc_getClass("NSObject");
+    Class ctrl_cls = objc_allocateClassPair(cls_ns, "SkyCageUIController", 0);
+    if (ctrl_cls) {
+        class_addMethod(ctrl_cls, S("panBall:"),         (IMP)imp_pan_ball,  "v24@0:8@16");
+        class_addMethod(ctrl_cls, S("panPanel:"),        (IMP)imp_pan_panel, "v24@0:8@16");
+        class_addMethod(ctrl_cls, S("tapBall:"),         (IMP)imp_tap_ball,  "v24@0:8@16");
+        class_addMethod(ctrl_cls, S("sliderChanged:"),   (IMP)imp_slider,    "v24@0:8@16");
+        class_addMethod(ctrl_cls, S("switchChanged:"),   (IMP)imp_switch,    "v24@0:8@16");
+        class_addMethod(ctrl_cls, S("buttonTapped:"),    (IMP)imp_button,    "v24@0:8@16");
+        objc_registerClassPair(ctrl_cls);
+    }
+    g_controller = msg0(msg_cls(ctrl_cls ? ctrl_cls : cls_ns, "alloc"), "init");
+
+    /* 屏幕尺寸 */
+    id screen = msg_cls(C("UIScreen"), "mainScreen");
+    CGRect sb = rectmsg0(screen, "bounds");
+
+    /* 顶层穿透 window */
+    g_window = msg_rect(msg_cls(cls_window, "alloc"), "initWithFrame:", sb);
+    vmsg_d(g_window, "setWindowLevel:", UIWindowLevelAlert + 1000.0);
+    vmsg1(g_window, "setBackgroundColor:", msg_rgb(0, 0, 0, 0));
+    ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setHidden:"), 0);
+    ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setUserInteractionEnabled:"), 0);   /* 非控件区域触摸穿透到游戏 */
+
+    /* 悬浮球 */
+    double ball_s = 56.0;
+    g_ball = msg_rect(msg_cls(cls_view, "alloc"), "initWithFrame:",
+                      mkrect(16, 120, ball_s, ball_s));
+    vmsg1(g_ball, "setBackgroundColor:", msg_rgb(0.08, 0.10, 0.12, 0.88));
+    vmsg_i(g_ball, "setUserInteractionEnabled:", 1);
+    id ball_layer = msg0(g_ball, "layer");
+    vmsg_d(ball_layer, "setCornerRadius:", 28.0);
+    vmsg_d(ball_layer, "setBorderWidth:", 2.0);
+    id border_col = msg0(msg_rgb(0.15, 0.95, 0.55, 1.0), "CGColor");
+    vmsg1(ball_layer, "setBorderColor:", border_col);
+    id ball_txt = make_label("SC", 0, 15, ball_s, 26, 16.0);
+    vmsg1(g_ball, "addSubview:", ball_txt);
+
+    g_pan_ball = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
+        msg_cls(C("UIPanGestureRecognizer"), "alloc"), S("initWithTarget:action:"),
+        g_controller, S("panBall:"));
+    g_tap_ball = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
+        msg_cls(C("UITapGestureRecognizer"), "alloc"), S("initWithTarget:action:"),
+        g_controller, S("tapBall:"));
+    vmsg1(g_ball, "addGestureRecognizer:", g_pan_ball);
+    vmsg1(g_ball, "addGestureRecognizer:", g_tap_ball);
+    vmsg1(g_window, "addSubview:", g_ball);
+
+    /* 参数面板 */
+    double pw = 296.0, ph = 508.0;
+    double px = (sb.size.width - pw) / 2.0;
+    double py = (sb.size.height - ph) / 2.0;
+    g_panel = msg_rect(msg_cls(cls_view, "alloc"), "initWithFrame:", mkrect(px, py, pw, ph));
+    vmsg1(g_panel, "setBackgroundColor:", msg_rgb(0.07, 0.08, 0.10, 0.94));
+    vmsg_i(g_panel, "setUserInteractionEnabled:", 1);
+    vmsg_d(msg0(g_panel, "layer"), "setCornerRadius:", 14.0);
+    ((void (*)(id, SEL, int))objc_msgSend)(g_panel, S("setHidden:"), 1);
+
+    /* 标题栏（可拖动） */
+    id hdr = msg_rect(msg_cls(cls_view, "alloc"), "initWithFrame:", mkrect(0, 0, pw, 44));
+    vmsg1(hdr, "setBackgroundColor:", msg_rgb(0.12, 0.28, 0.24, 0.95));
+    vmsg_i(hdr, "setUserInteractionEnabled:", 1);
+    vmsg1(hdr, "addSubview:", make_label("sky_cage iOS  v1.3.54", 8, 8, pw - 16, 28, 15.0));
+    g_pan_panel = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
+        msg_cls(C("UIPanGestureRecognizer"), "alloc"), S("initWithTarget:action:"),
+        g_controller, S("panPanel:"));
+    vmsg1(hdr, "addGestureRecognizer:", g_pan_panel);
+    vmsg1(g_panel, "addSubview:", hdr);
+
+    /* 状态行 */
+    g_status = make_label("armed=0 hits=0 applied=0", 10, 48, pw - 20, 30, 11.0);
+    vmsg1(g_panel, "addSubview:", g_status);
+
+    /* ENABLED 开关 */
+    id en_lb = make_label("ENABLED", 12, 82, 120, 26, 13.0);
+    vmsg1(g_panel, "addSubview:", en_lb);
+    SkyCfg *cfg = sky_cage_get_cfg();
+    id en_sw = msg_rect(msg_cls(C("UISwitch"), "alloc"), "initWithFrame:", mkrect(pw - 74, 80, 54, 30));
+    vmsg_i(en_sw, "setTag:", TAG_ENABLED);
+    ((void (*)(id, SEL, int))objc_msgSend)(en_sw, S("setOn:"), cfg ? cfg->enabled : 1);
+    ((void (*)(id, SEL, id, SEL, unsigned long))objc_msgSend)(
+        en_sw, S("addTarget:action:forControlEvents:"), g_controller,
+        S("switchChanged:"), (unsigned long)UIControlEventValueChanged);
+    vmsg1(g_panel, "addSubview:", en_sw);
+
+    /* 7 个参数滑条 */
+    for (int i = 0; i < SKY_SLIDER_N; i++) {
+        double y = 116 + i * 44.0;
+        id nm = make_label(k_sliders[i].label, 12, y, 70, 22, 12.0);
+        vmsg1(g_panel, "addSubview:", nm);
+        double minv = -10.0, maxv = 10.0, val = 0.0;
+        switch (k_sliders[i].tag) {
+            case TAG_SCALE: minv = 0.05; maxv = 5.0;  val = cfg ? cfg->scale : 1.0; break;
+            case TAG_YAW:   minv = -180; maxv = 180;  val = cfg ? cfg->yaw : 0; break;
+            case TAG_PITCH: minv = -180; maxv = 180;  val = cfg ? cfg->pitch : 0; break;
+            case TAG_ROLL:  minv = -180; maxv = 180;  val = cfg ? cfg->roll : 0; break;
+            case TAG_DX:    val = cfg ? cfg->dx : 0; break;
+            case TAG_DY:    val = cfg ? cfg->dy : 0; break;
+            case TAG_DZ:    val = cfg ? cfg->dz : 0; break;
+        }
+        id sl = make_slider(k_sliders[i].tag, 82, y - 2, 152, minv, maxv, val);
+        vmsg1(g_panel, "addSubview:", sl);
+        char buf[48]; snprintf(buf, sizeof(buf), "%.2f", val);
+        g_val_label[i] = make_label(buf, 238, y, 48, 22, 11.0);
+        vmsg1(g_panel, "addSubview:", g_val_label[i]);
+    }
+
+    /* 底部 3 个按钮 */
+    double by = 116 + SKY_SLIDER_N * 44.0 + 6.0;
+    vmsg1(g_panel, "addSubview:", make_button("保存", TAG_BTN_SAVE,   10, by, 86, 34));
+    vmsg1(g_panel, "addSubview:", make_button("重置", TAG_BTN_RESET, 105, by, 86, 34));
+    vmsg1(g_panel, "addSubview:", make_button("隐藏", TAG_BTN_HIDE,  200, by, 86, 34));
+
+    vmsg1(g_window, "addSubview:", g_panel);
+    g_ui_ready = 1;
+}
+
+static void refresh_status(void *unused)
+{
+    (void)unused;
+    if (!g_ui_ready || !g_status) return;
+    SkyState *st = sky_cage_get_state();
+    SkyCfg *cfg = sky_cage_get_cfg();
+    if (!st || !cfg) return;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "armed=%d hits=%llu applied=%llu thr=%llu scale=%.2f",
+             (int)st->armed, (unsigned long long)st->hits,
+             (unsigned long long)st->applied, (unsigned long long)st->armed_threads,
+             cfg->scale);
+    vmsg1(g_status, "setText:", str(buf));
+}
+
+static void *status_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        usleep(500000);
+        if (!g_ui_ready) continue;
+        dispatch_async_f(dispatch_get_main_queue(), NULL, refresh_status);
+    }
+    return NULL;
+}
+
+int sky_ui_start(void)
+{
+    if (!C("UIWindow") || !C("UIView") || !objc_getClass("UIApplication")) return 0;
+    dispatch_async_f(dispatch_get_main_queue(), NULL, build_ui);
+    void *th = NULL;
+    if (pthread_create(&th, NULL, status_thread, NULL) == 0) pthread_detach(th);
+    return 1;
+}
+
+void sky_ui_stop(void)
+{
+    if (g_window) ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setHidden:"), 1);
+    g_ui_ready = 0;
+}

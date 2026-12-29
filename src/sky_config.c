@@ -257,6 +257,34 @@ int sky_cfg_load(SkyCfg *c, const char *path, char *rej, size_t rejsz)
     return 1;
 }
 
+int sky_cfg_save(const SkyCfg *c, const char *path)
+{
+    if (!c || !path || !path[0]) return 0;
+    FILE *fp = fopen(path, "w");
+    if (!fp) return 0;
+    fprintf(fp, "# placehook.cfg - sky_cage iOS %s (saved by panel)\n", SKY_VER);
+    fprintf(fp, "IMAGE_NAME=%s\nSITE_RVA=0x%llX\nPATTERN=%s\n", c->image_name,
+            (unsigned long long)c->site_rva, c->pattern);
+    fprintf(fp, "OBJ_REG=%d\nMTX_REG=%d\nMATRIX_MODE=%d\nMTX_OFF=0x%llX\n",
+            c->obj_reg, c->mtx_reg, c->matrix_mode, (unsigned long long)c->mtx_off);
+    fprintf(fp, "Q_OFF=0x%llX\nQ_NAME_OFF=0x%llX\nCAGE_B_VT_RVA=0x%llX\nCAGE_Q_VT_RVA=0x%llX\n",
+            (unsigned long long)c->q_off, (unsigned long long)c->q_name_off,
+            (unsigned long long)c->cage_b_vt_rva, (unsigned long long)c->cage_q_vt_rva);
+    fprintf(fp, "BRK_SLOT=%d\nBCR_VALUE=0x%llX\nANTI_DETECT=%d\n",
+            c->brk_slot, (unsigned long long)c->bcr_value, c->anti_detect);
+    fprintf(fp, "ENABLED=%d\nSCALE=%.4f\nSCALE_X=%.4f\nSCALE_Y=%.4f\nSCALE_Z=%.4f\n",
+            c->enabled, c->scale, c->sx, c->sy, c->sz);
+    fprintf(fp, "YAW=%.4f\nPITCH=%.4f\nROLL=%.4f\nDX=%.4f\nDY=%.4f\nDZ=%.4f\n",
+            c->yaw, c->pitch, c->roll, c->dx, c->dy, c->dz);
+    fprintf(fp, "FILTER=%s\nLOG_APPLY=%d\nACT=%s\nACT_X=%.4f\nACT_Y=%.4f\nACT_Z=%.4f\n",
+            c->filter, c->log_apply, sky_act_name(c->act), c->ax, c->ay, c->az);
+    fprintf(fp, "ACT_HEIGHT=%.4f\nACT_DELAY_MS=%d\nBIND_IDX=%d\nBIND_AUTO_NEW=%d\nVERIFY=%d\n",
+            c->aheight, c->adelay, c->bind_idx, c->bind_auto_new, c->verify);
+    fflush(fp);
+    fclose(fp);
+    return 1;
+}
+
 int sky_cfg_reload_if_changed(SkyCfg *c, uint64_t *gen)
 {
     struct stat st;

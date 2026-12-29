@@ -7,7 +7,8 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = SkyCage
 SkyCage_FILES = Tweak.xm ../src/sky_config.c ../src/sky_matrix.c \
-                ../src/sky_hwbrk.c ../src/sky_rebind.c ../src/sky_entry.c
+                ../src/sky_hwbrk.c ../src/sky_rebind.c ../src/sky_ui.c \
+                ../src/sky_entry.c
 SkyCage_CFLAGS = -fobjc-arc -I../include
 SkyCage_FRAMEWORKS = Foundation
 

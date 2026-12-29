@@ -20,7 +20,7 @@ PC 版的核心链路是「**在放置物品写世界矩阵的入口设置 DR0 �
 | 矩阵变换 | `plh_transform()` 逐行 缩放→YAW→PITCH→ROLL + 平移行 | `sky_transform()` **逐公式一致移植**，含 1±5% 新鲜判定与上次输出反馈幂等保护 | `src/sky_matrix.c` |
 | 配置与热重载 | `placehook.cfg`，~0.5s | `placehook.cfg`，~0.3s，键名兼容 | `src/sky_config.c` |
 | 反检测 | 无（Windows VEH 不明显） | fishhook 风格重绑定 `task/thread_get_exception_ports`，脱敏 `EXC_MASK_BREAKPOINT` | `src/sky_rebind.c` |
-| 菜单 / Overlay | Dear ImGui + DX11 | 未移植 GUI（iOS 上以配置文件 + 状态文件驱动） | — |
+| 菜单 / Overlay | Dear ImGui + DX11 | 悬浮球 + 参数面板（纯 C 经 Objective-C 运行时驱动 UIKit，见 `src/sky_ui.c`） | `src/sky_ui.c` |
 
 ```text
 目标 App 执行放置物品写矩阵入口 (PC = SITE_RVA)
@@ -59,6 +59,7 @@ sky_handle_breakpoint()
 | `src/sky_matrix.c` | 与 PC 版 `plh_transform` 等价的变换与幂等判定 |
 | `src/sky_hwbrk.c` | Mach 异常服务、BVR/BCR 武装、单步越过、站点定位（RVA / 模式扫描）、看门狗、状态日志 |
 | `src/sky_rebind.c` | `__la_symbol_ptr/__nl_symbol_ptr/__got` 符号重绑定 |
+| `src/sky_ui.c` | iOS 悬浮球 + 参数面板（objc_msgSend 直驱 UIKit，实时调参/保存/状态显示） |
 | `src/sky_entry.c` | `__attribute__((constructor))` 注入入口、路径解析 |
 | `placehook.cfg` | 默认配置（键名兼容 PC 版） |
 | `build.sh` / `Makefile` | Linux 交叉编译一键构建 + 单元测试 + 产物校验 |
@@ -89,11 +90,11 @@ make verify    # 校验 Mach-O 头、Load Commands、构造入口
 构建结果（本仓库已附带，可直接取用；两个切片均已 **ad-hoc 代码签名**）：
 
 ```text
-FAT dylib: sky_cage.dylib (2 slices, 168779 bytes)
+FAT dylib: sky_cage.dylib (2 slices, 201499 bytes)
   arm64:  cputype=0x100000c subtype=0x0 install_name=@rpath/sky_cage.dylib min_ios=14.0.0
-          constructor=True sig=ad-hoc(sky_cage.dylib, 17 pages, 69632B)
+          constructor=True sig=ad-hoc(sky_cage.dylib, 21 pages, 86016B)
   arm64e: cputype=0x100000c subtype=0x2 install_name=@rpath/sky_cage.dylib min_ios=14.0.0
-          constructor=True sig=ad-hoc(sky_cage.dylib, 17 pages, 69632B)
+          constructor=True sig=ad-hoc(sky_cage.dylib, 21 pages, 86016B)
 VERIFY OK
 ```
 
@@ -165,6 +166,23 @@ dylib 加载后在自身所在目录查找 `placehook.cfg`（找不到时回退 
 
 ---
 
+## 4.5 悬浮球与参数面板
+
+dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
+
+- **拖动悬浮球**：移动到屏幕任意位置；
+- **点击悬浮球**：展开 / 收起参数面板（面板标题栏也可拖动）；
+- **面板控件**：
+  - `ENABLED` 开关：即时启停矩阵变换；
+  - `SCALE / YAW / PITCH / ROLL / DX / DY / DZ` 七个滑条：实时修改当前内存配置，数值即时显示；
+  - `保存`：把当前参数写入 `placehook.cfg`（随后热重载生效）；
+  - `重置`：恢复 `SCALE=1`、旋转与位移全 0；
+  - `隐藏`：收起面板（悬浮球仍在，可再次点击展开）；
+- 状态行每 0.5s 刷新 `armed / hits / applied / threads / scale`；
+- 独立 `UIWindow`（`windowLevel=3000`），非控件区域 `userInteractionEnabled=NO`，触摸穿透到游戏，不影响操作。
+
+> 界面通过 Objective-C 运行时直接调用 UIKit（`objc_msgSend`），无需 Apple SDK 或 Objective-C 源文件；若宿主进程未加载 UIKit，界面会自动跳过，不影响核心 Hook 功能。
+
 ## 5. 部署方式
 
 1. **Theos / ElleKit（推荐）**：按 §3.2 `make package && make install`，注入到目标进程后 `%ctor` 自动调用 `sky_cage_main()`。
@@ -185,7 +203,7 @@ dylib 加载后在自身所在目录查找 `placehook.cfg`（找不到时回退 
 
 `tools/sign_adhoc.py` 已按 Darwin 链接器同源算法生成 **大端 CodeDirectory + 单 Blob SuperBlob**，两种错误均已修复。若自行编译或仍遇签名报错，按以下顺序排查：
 
-1. **确认签名存在**：设备上执行 `codesign -dv --verbose=2 sky_cage.dylib`，应看到 `flags=0x20002(adhoc,linker-signed)`、`Signature size=667` 与 `CodeDirectory v=20400`。
+1. **确认签名存在**：设备上执行 `codesign -dv --verbose=2 sky_cage.dylib`，应看到 `flags=0x20002(adhoc,linker-signed)`、`Signature size=795` 与 `CodeDirectory v=20400`。
 2. **本地重新签名**：
    ```bash
    ldid -S sky_cage.dylib          # 越狱设备
@@ -219,7 +237,7 @@ VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/
 - **版本相关偏移**：`SITE_RVA` / `PATTERN` / 寄存器号 / vtable RVA 必须针对目标 App 版本重新定位。
 - **硬件断点数量**：AArch64 提供 16 组 BVR/BCR，XNU 用户态通常开放前 6 组；本实现默认只用 `BRK_SLOT=0`。
 - **arm64e PAC / 链式修复**：`ANTI_DETECT` 的符号重绑定覆盖经典 `__la_symbol_ptr/__nl_symbol_ptr/__got`；在启用 chained fixups / `__auth_got` 签名指针的 arm64e 进程上建议设 `ANTI_DETECT=0`，或用 Theos 真机链编译并按需适配 PAC 签名。核心硬件断点功能不受影响。
-- **无 GUI 菜单**：PC 版的 ImGui overlay / 快捷键 / ESP 绘制未移植到 iOS；iOS 版以配置 + 状态文件 + 矩阵/行为层实现核心能力对等。
+- **GUI 范围**：已提供悬浮球 + 核心变换参数面板；PC 版的 ImGui/Esp/快捷键菜单尚未逐项移植，高级行为层（ACT / LOCK / RIDE / ESP）仍通过 `placehook.cfg` 配置。
 
 ---
 

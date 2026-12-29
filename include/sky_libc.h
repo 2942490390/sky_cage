@@ -18,6 +18,7 @@
 #  include <unistd.h>
 #  include <time.h>
 #  include <fcntl.h>
+#  include <sys/stat.h>
 #else
 typedef struct __sky_FILE FILE;
 #  define EOF (-1)

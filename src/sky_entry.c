@@ -7,6 +7,7 @@
 #include "sky_entry.h"
 #include "sky_config.h"
 #include "sky_hwbrk.h"
+#include "sky_ui.h"
 #include "sky_libc.h"
 #if SKY_HAS_APPLE_SDK || !defined(SKY_CROSS_IOS)
 #  include <string.h>
@@ -23,6 +24,8 @@ static int      g_inited = 0;
 
 const char *sky_cage_version(void) { return SKY_VER; }
 int sky_cage_armed(void) { return (int)g_state.armed; }
+SkyCfg *sky_cage_get_cfg(void) { return &g_cfg; }
+SkyState *sky_cage_get_state(void) { return &g_state; }
 
 static void resolve_paths(SkyCfg *c)
 {
@@ -73,7 +76,9 @@ int sky_cage_main(void)
     g_env.state = &g_state;
 
 #if SKY_HAS_APPLE_SDK
-    return sky_hwbrk_start(&g_env) ? 1 : 0;
+    sky_hwbrk_start(&g_env);
+    sky_ui_start();
+    return 1;
 #else
     return 1;
 #endif

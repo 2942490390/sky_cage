@@ -164,12 +164,14 @@ extern const struct mach_header *_dyld_get_image_header(uint32_t);
 extern const char *_dyld_get_image_name(uint32_t);
 extern intptr_t _dyld_get_image_vmaddr_slide(uint32_t);
 extern int sysctlbyname(const char *, void *, size_t *, const void *, size_t);
+#ifdef SKY_CROSS_IOS
 struct stat {
     uint64_t st_dev; uint64_t st_ino; uint64_t st_nlink; uint32_t st_mode;
     uint32_t st_uid; uint32_t st_gid; uint64_t st_rdev; uint64_t st_size;
     uint64_t st_atime; uint64_t st_mtime; uint64_t st_ctime;
 };
 extern int stat(const char *, struct stat *);
+#endif
 #endif
 
 /* ------------------------------------------------------------------ 通用 Mach 消息布局 */

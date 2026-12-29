@@ -9,7 +9,8 @@ mkdir -p "$BUILD"
 CC="${CC:-clang}"
 MIN_IOS="${MIN_IOS:-14.0}"
 SRC=("$ROOT/src/sky_config.c" "$ROOT/src/sky_matrix.c" "$ROOT/src/sky_hwbrk.c"
-     "$ROOT/src/sky_rebind.c" "$ROOT/src/sky_entry.c")
+     "$ROOT/src/sky_rebind.c" "$ROOT/src/sky_ui.c"
+     "$ROOT/src/sky_entry.c")
 
 build_slice() {
     local arch="$1" out="$2"
