@@ -58,6 +58,9 @@ static inline id msg_cls(Class c, const char *s) {
 static inline id msg_rect(id o, const char *s, CGRect r) {
     return ((id (*)(id, SEL, CGRect))objc_msgSend)(o, S(s), r);
 }
+static inline __attribute__((unused)) void vmsg0(id o, const char *s) {
+    ((void (*)(id, SEL))objc_msgSend)(o, S(s));
+}
 static inline void vmsg1(id o, const char *s, id a) {
     ((void (*)(id, SEL, id))objc_msgSend)(o, S(s), a);
 }
@@ -273,22 +276,44 @@ static id make_button(const char *title, int tag, double x, double y, double w, 
 }
 
 /*
- * 自定义 UIWindow 子类的 hitTest:withEvent:：
- * 只有悬浮球和展开的面板接收触摸，其余区域返回 nil -> UIKit 自动穿透到下层游戏窗口。
- * 注意：不能把 window.userInteractionEnabled 设为 NO，否则 UIView hitTest 会直接返回 nil，
- * 连悬浮球自身也无法点击。
+ * 与已验证的 iOS Sky 悬浮窗方案一致：不新建 UIWindow，而是把悬浮球和面板
+ * 直接挂到游戏当前的 keyWindow 上，并由定时器持续 bringSubviewToFront 置顶。
+ * 这样避免 Scene 绑定、窗口层级和触摸穿透等所有兼容性问题。
  */
-static id imp_window_hittest(id self, SEL _cmd, CGPoint pt, id event)
+static id active_window(void)
 {
-    (void)self; (void)_cmd;
-    id hit = NULL;
-    if (g_ball) {
-        hit = ((id (*)(id, SEL, CGPoint, id))objc_msgSend)(g_ball, S("hitTest:withEvent:"), pt, event);
-        if (hit) return hit;
+    if (!C("UIApplication")) return NULL;
+    id app = ((id (*)(Class, SEL))objc_msgSend)(C("UIApplication"), S("sharedApplication"));
+    if (!app) return NULL;
+    Class wsc = C("UIWindowScene");
+    if (wsc) {
+        id scenes = msg0(app, "connectedScenes");
+        id it = scenes ? msg0(scenes, "objectEnumerator") : NULL;
+        id scene = NULL;
+        while (it && (scene = msg0(it, "nextObject")) != NULL) {
+            /* UISceneActivationStateForegroundActive = 3 */
+            long st = ((long (*)(id, SEL))objc_msgSend)(scene, S("activationState"));
+            if (st != 3) continue;
+            if (!((int (*)(id, SEL, Class))objc_msgSend)(scene, S("isKindOfClass:"), wsc)) continue;
+            id wins = msg0(scene, "windows");
+            id wit = wins ? msg0(wins, "objectEnumerator") : NULL;
+            id w = NULL;
+            while (wit && (w = msg0(wit, "nextObject")) != NULL) {
+                int key = ((int (*)(id, SEL))objc_msgSend)(w, S("isKeyWindow"));
+                int hid = ((int (*)(id, SEL))objc_msgSend)(w, S("isHidden"));
+                if (key && !hid) return w;
+            }
+        }
     }
-    if (g_panel && g_panel_visible) {
-        hit = ((id (*)(id, SEL, CGPoint, id))objc_msgSend)(g_panel, S("hitTest:withEvent:"), pt, event);
-        if (hit) return hit;
+    id key = msg0(app, "keyWindow");
+    if (key && !((int (*)(id, SEL))objc_msgSend)(key, S("isHidden"))) return key;
+    id all = msg0(app, "windows");
+    id ait = all ? msg0(all, "objectEnumerator") : NULL;
+    id w = NULL;
+    while (ait && (w = msg0(ait, "nextObject")) != NULL) {
+        int hid = ((int (*)(id, SEL))objc_msgSend)(w, S("isHidden"));
+        double lvl = ((double (*)(id, SEL))objc_msgSend)(w, S("windowLevel"));
+        if (!hid && lvl == 0.0) return w;
     }
     return NULL;
 }
@@ -297,8 +322,8 @@ static void build_ui(void *unused)
 {
     (void)unused;
     if (g_ui_ready) return;
-    Class cls_window = C("UIWindow"), cls_view = C("UIView"), cls_ns = C("NSObject");
-    if (!cls_window || !cls_view || !cls_ns) { ui_diag("missing UIKit classes"); return; }
+    Class cls_view = C("UIView"), cls_ns = C("NSObject");
+    if (!cls_view || !cls_ns) { ui_diag("missing UIKit classes"); return; }
     ui_diag("build_ui: controller");
     g_ui_attempts++;
 
@@ -323,42 +348,11 @@ static void build_ui(void *unused)
     id screen = msg_cls(C("UIScreen"), "mainScreen");
     CGRect sb = rectmsg0(screen, "bounds");
 
-    /* 动态创建穿透型 UIWindow 子类 */
-    Class win_cls = objc_getClass("SkyCageOverlayWindow");
-    if (!win_cls) {
-        win_cls = objc_allocateClassPair(cls_window, "SkyCageOverlayWindow", 0);
-        if (win_cls) {
-            class_addMethod(win_cls, S("hitTest:withEvent:"), (IMP)imp_window_hittest, "@24@0:8{CGPoint=dd}16@24");
-            objc_registerClassPair(win_cls);
-        }
-    }
-
-    /* iOS 13+ Scene 绑定：必须关联到 UIWindowScene，否则窗口可能不显示 */
-    ui_diag("build_ui: alloc window");
-    int scene_bound = 0;
-    id app = ((id (*)(Class, SEL))objc_msgSend)(C("UIApplication"), S("sharedApplication"));
-    if (app && C("UIWindowScene")) {
-        id scenes = msg0(app, "connectedScenes");
-        id scene = scenes ? msg0(scenes, "anyObject") : NULL;
-        if (scene && ((int (*)(id, SEL, Class))objc_msgSend)(scene, S("isKindOfClass:"), C("UIWindowScene"))) {
-            g_window = ((id (*)(id, SEL, id))objc_msgSend)(
-                msg_cls(win_cls ? win_cls : cls_window, "alloc"),
-                S("initWithWindowScene:"), scene);
-            if (g_window) {
-                ((void (*)(id, SEL, CGRect))objc_msgSend)(g_window, S("setFrame:"), sb);
-                scene_bound = 1;
-            }
-        }
-    }
-    if (!g_window) {
-        g_window = msg_rect(msg_cls(win_cls ? win_cls : cls_window, "alloc"), "initWithFrame:", sb);
-    }
-    if (!g_window) { ui_diag("window alloc failed"); return; }
-    ui_diag(scene_bound ? "build_ui: window created (scene)" : "build_ui: window created (frame)");
-    vmsg_d(g_window, "setWindowLevel:", UIWindowLevelAlert + 1000.0);
-    vmsg1(g_window, "setBackgroundColor:", msg_rgb(0, 0, 0, 0));
-    ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setUserInteractionEnabled:"), 1);
-    /* 先隐藏，待子视图全部装配完毕后再显示 */
+    /* 直接挂载到游戏当前 keyWindow（参考已验证的 FloatingWindowDylib 方案） */
+    ui_diag("build_ui: find active window");
+    g_window = active_window();
+    if (!g_window) { ui_diag("no active keyWindow"); return; }
+    ui_diag("build_ui: host keyWindow found");
 
     /* 悬浮球 */
     double ball_s = 56.0;
@@ -450,10 +444,29 @@ static void build_ui(void *unused)
     vmsg1(g_panel, "addSubview:", make_button("隐藏", TAG_BTN_HIDE,  200, by, 86, 34));
 
     vmsg1(g_window, "addSubview:", g_panel);
-    /* 子视图装配完毕后显示窗口 */
-    ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setHidden:"), 0);
+    vmsg1(g_window, "addSubview:", g_ball);
     g_ui_ready = 1;
-    snprintf(g_ui_diag, sizeof(g_ui_diag), "OK (ball+panel visible, scene=%d, level=3000)", scene_bound);
+    snprintf(g_ui_diag, sizeof(g_ui_diag), "OK (attached to game keyWindow)");
+    ui_diag(g_ui_diag);
+}
+
+static void refresh_status(void *unused);
+
+/* 0.5s 定时置顶，与参考方案 keepInterfaceInFront 一致 */
+static void keep_in_front(void *unused)
+{
+    (void)unused;
+    if (!g_ui_ready || g_ui_stopping) return;
+    id host = active_window();
+    if (!host) return;
+    if (g_window != host) {
+        g_window = host;
+        vmsg1(host, "addSubview:", g_panel);
+        vmsg1(host, "addSubview:", g_ball);
+    }
+    if (g_panel_visible) vmsg1(host, "bringSubviewToFront:", g_panel);
+    vmsg1(host, "bringSubviewToFront:", g_ball);
+    refresh_status(NULL);
 }
 
 static void refresh_status(void *unused)
@@ -477,7 +490,7 @@ static void *status_thread(void *arg)
     for (;;) {
         usleep(500000);
         if (!g_ui_ready) continue;
-        dispatch_async_f(dispatch_get_main_queue(), NULL, refresh_status);
+        dispatch_async_f(dispatch_get_main_queue(), NULL, keep_in_front);
     }
     return NULL;
 }
@@ -517,7 +530,8 @@ int sky_ui_start(void)
 void sky_ui_stop(void)
 {
     g_ui_stopping = 1;
-    if (g_window) ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setHidden:"), 1);
+    if (g_ball) vmsg0(g_ball, "removeFromSuperview");
+    if (g_panel) vmsg0(g_panel, "removeFromSuperview");
     g_ui_ready = 0;
     ui_diag("stopped");
 }
