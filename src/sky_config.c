@@ -90,7 +90,8 @@ void sky_cfg_init(SkyCfg *c)
     c->cage_q_vt_rva = 0x241B510ULL;
     c->brk_slot = 0;
     c->bcr_value = SKY_BCR_IOS_DEFAULT;
-    c->anti_detect = 1;
+    /* 默认关闭 GOT 重绑定反检测：对 chained fixups/arm64e 镜像存在风险，需显式开启 */
+    c->anti_detect = 0;
     c->act_off_t = 0x60;
     c->q_local_off = 0x1D0;
 }
@@ -287,13 +288,27 @@ int sky_cfg_save(const SkyCfg *c, const char *path)
 
 int sky_cfg_reload_if_changed(SkyCfg *c, uint64_t *gen)
 {
-    struct stat st;
-    if (stat(c->cfg_path, &st) != 0) return 0;
-    uint64_t sig = ((uint64_t)st.st_size << 32) ^ (uint64_t)st.st_mtime;
-    if (*gen && sig == *gen) return 0;
+    /*
+     * 不再调用 stat()：Linux 交叉编译下手写 Darwin struct stat 尺寸错误（88 vs 144 字节），
+     * stat() 会写越界破坏线程栈导致崩溃。改为直接读内容算 FNV-1a 哈希判断是否变化。
+     */
+    if (!c || !c->cfg_path[0]) return 0;
+    FILE *fp = fopen(c->cfg_path, "rb");
+    if (!fp) return 0;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf), fp);
+    fclose(fp);
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)(unsigned char)buf[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t)n;
+    if (h == 0) h = 1;
+    if (*gen && h == *gen) return 0;
     char rej[96];
     if (sky_cfg_load(c, c->cfg_path, rej, sizeof(rej))) {
-        *gen = sig;
+        *gen = h;
         return 1;
     }
     return 0;

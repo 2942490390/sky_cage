@@ -131,7 +131,7 @@ dylib 加载后在自身所在目录查找 `placehook.cfg`（找不到时回退 
 | `CAGE_B_VT_RVA` / `CAGE_Q_VT_RVA` | `0x23EFF30` / `0x241B510` | 笼子类 vtable RVA 白名单（PC r63 参考值；iOS 版本需自行更新，置 0 可关闭白名单） |
 | `ACT_OFF_T` / `Q_LOCAL_OFF` | `0x60` / `0x1D0` | 行为层写坐标的对象内偏移 |
 | `BRK_SLOT` / `BCR_VALUE` | `0` / `0x1e5` | 使用 `BVR[n]/BCR[n]`（0..15）；`0x1e5` 为 iOS 用户态已验证控制字（EL0 断点 + SS 语义），亦可用 `0x79` |
-| `ANTI_DETECT` | `1` | 重绑定 `task_get_exception_ports` / `thread_get_exception_ports`，隐藏 `EXC_MASK_BREAKPOINT` |
+| `ANTI_DETECT` | `0` | 重绑定主程序 `task_get_exception_ports` / `thread_get_exception_ports`，隐藏 `EXC_MASK_BREAKPOINT`。默认关闭；仅在经典绑定（无 chained fixups）且站点已配置时生效，详见 §5.2 / §7 |
 
 > 由于 iOS 游戏二进制与 PC r63 完全不同，上述 RVA / 寄存器 / 偏移必须由使用者对目标版本反汇编后填入；这是唯一无法从 PC 版直接照搬的部分。
 
@@ -180,6 +180,7 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
   - `隐藏`：收起面板（悬浮球仍在，可再次点击展开）；
 - 状态行每 0.5s 刷新 `armed / hits / applied / threads / scale`；
 - 与已验证的 iOS Sky 悬浮窗方案一致：**不新建 UIWindow**，而是定位游戏当前 `keyWindow`（Scene 前台激活 → `isKeyWindow` → `windowLevel == Normal` 回退），把圆形按钮与面板 `addSubview` 到宿主窗口，并每 0.5s `bringSubviewToFront` 保持置顶；
+- 关于 0.5s 定时器：**悬浮球/窗口首次显示不依赖它**（由 `ui_init_thread` 等到 UIKit 就绪后经主队列 `build_ui` 直接挂载）；定时器只用于宿主切换场景/重建窗口时自动重新挂载与置顶，单次开销仅一次主线程轻量比较；
 - 若界面未出现，可查看同目录 `placehook_ui.txt`（记录 UI 初始化每一步状态）与 `placehook_state.txt` 中的 `ui=` 字段；
 - 交叉编译用 `SKY_TARGET_APPLE` 控制运行期代码、`SKY_HAS_APPLE_SDK` 只控制是否包含 SDK 头文件，两者不可混用（否则运行期实现会被整体裁掉）。
 
@@ -215,9 +216,44 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
 4. **库校验（Library Validation）**：若宿主 App 带 `CS_REQUIRE_LV` 且未由越狱环境绕过，则只允许加载 Apple 平台库或**同 Team ID** 的 dylib；ad-hoc 签名没有 Team ID，此时需要用与目标 App 相同证书签名，或关闭宿主库校验。
 5. **架构匹配**：本产物为 `arm64 + arm64e` 通用二进制；arm64e 切片设为 `CPU_SUBTYPE_ARM64E(2)`（不含 PTRAUTH ABI 标志 `0x80000000`），避免 dyld 按 PAC ABI 严格校验时拒绝。
 
+### 5.2 排错：注入后打开进程立即崩溃（v1.3.55 已修复）
+
+如果注入后 App 启动即闪退（而非仅界面不显示），根因在运行期代码与 ABI 声明，而不是签名。此版本逐项修复了以下 7 处致命问题：
+
+| # | 位置 | 问题 | 后果 | 修复 |
+|---|---|---|---|---|
+| 1 | `sky_mach.h` | 把 `mach_task_self()` 声明成函数，导入 `_mach_task_self` | iOS 上只有数据符号 `_mach_task_self_`（宏展开），`dyld` 在加载时 **Symbol not found 直接 abort** | 改为 `extern mach_port_t mach_task_self_;` + 宏 |
+| 2 | `sky_ui.c` | `extern void *objc_msgSend;` 声明为变量 | 编译器先取 GOT 再解引用，把 `objc_msgSend` 机器码前 8 字节当函数指针调用 → 任意 UI 调用即崩溃 | 改为函数声明 `extern void objc_msgSend(void);` |
+| 3 | `sky_mach.h` / `sky_hwbrk.c` / `sky_config.c` | 手写 Darwin `struct stat` 仅 88 字节（真实 144 字节） | `stat()` 写越界破坏线程栈；构造函数后的配置加载与看门狗 300ms 即触发 | 彻底移除 `stat()`：改用 `access()` 判存在、`fopen/fread` 内容哈希热重载 |
+| 4 | `sky_rebind.c` | 默认 `ANTI_DETECT=1`，构造函数内遍历所有镜像 GOT；未校验 indirect 下标、字符串偏移，未跳过 `__auth_got` 与 chained fixups | 读越界/写坏 GOT → 加载即崩溃或后续调用崩溃 | 默认关闭；重写为安全版：仅 `MH_EXECUTE`、跳过 chained fixups 与 `__auth_got`、全边界校验、`vm_protect` 失败不写 |
+| 5 | `sky_mach.h` / `sky_hwbrk.c` | Mach 常量错误（`MAKE_SEND=0x11` 应为 20、`MOVE_SEND_ONCE=0x15` 应为 18）、`mach_msg_header_t` 缺 `msgh_voucher_port`（20 vs 24 字节）、MIG 请求端口描述符偏移错位（name 在 0x1C/0x28 而非 0x20/0x2C） | 异常端口权利传递失败、接收缓冲区尺寸错误、`thread_get_state` 用错端口 → 一旦装断点即崩/挂死 | 按 XNU `message.h` / MIG 生成结构逐字段修正，请求 88B、回复 36B |
+| 6 | `sky_hwbrk.c` | 构造即注册 `EXC_MASK_BREAKPOINT`；`task_threads` 返回的线程端口从未释放；用 `pthread_equal(pthread_self, (pthread_t)port)` 跳自身无效 | 端口 table 泄漏；看门狗可能 suspend 自己导致挂死；默认无站点也接管异常 | 仅在 `site_addr != 0` 时懒注册异常端口（默认零侵入）；用 `pthread_threadid_np` + `thread_info` 精确跳过自身/异常/看门狗线程；逐个 `mach_port_deallocate` |
+| 7 | `sky_ui.c` | UISlider `setValue/setMinimumValue/setMaximumValue` 是 `float`，却按 `CGFloat(double)` 调用；`value` 按 double 读回 | 参数/返回值错位（值恒为 0 或 NaN），UI 数值异常 | 新增 `vmsg_f/fmsg0` 按 `float` 调用与读回 |
+
+另外两项稳定性改造：
+
+- **构造函数只做文件 IO**：`sky_cage_main()` 读取配置后创建 `sky_bootstrap_thread`，延后 250ms 再启动硬件断点看门狗与 UI 初始化线程，避免在 `dlopen`/`dyld` 加载上下文内注册 Mach 异常端口或操作 Objective-C；
+- **零侵入默认档**：`SITE_RVA=0`（默认）且无 `PATTERN` 时，只运行配置热重载看门狗与状态输出，不注册异常端口、不改任何线程、不动任何 GOT —— 即使偏移未配置也能正常悬浮球与面板。
+
+验证方式（仓库 `tools/verify_dylib.py` 已内置）：
+
+```text
+每个切片检查导入符号：
+  - 禁止出现 _mach_task_self / _stat / _vm_page_size / _pthread_equal
+  - 必须包含 _mach_task_self_ / _objc_msgSend / _pthread_threadid_np / _access /
+    _task_set_exception_ports / _thread_info
+反汇编确认 objc_msgSend 调用于 __la_symbol_ptr 处单次装载后直接 br（无二次解引用）。
+```
+
+若仍崩溃，请查看设备崩溃日志（`/var/mobile/Library/Logs/CrashReporter/` 或 `idevicesyslog`）中 `Termination Reason` / `Exception Type` 与 `symbol not found` 行，并附同目录 `placehook_ui.txt`、`placehook_state.txt` 内容。
+
 ## 6. 测试与验证结果
 
 ```text
+$ ./build.sh
+  [交叉期 ABI 断言] tests/abi_check.c：Mach 消息头 24B / 异常请求 88B / 回复 36B /
+                  端口描述符 12B(name@0x1C,0x28) / 线程状态 272B / 调试状态 520B /
+                  MACH_MSG_TYPE_* 常量全部通过
 $ make test
 test_sky_cage: 46 passed, 0 failed
 
@@ -227,6 +263,8 @@ test_sky_cage: 46 passed, 0 failed
 
 $ make verify
 VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/签名页哈希均符合预期
+  arm64:  ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=60
+  arm64e: ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=60
 ```
 
 受当前沙箱为 Linux 环境所限，**真机 ARM64 硬件断点异常闭环无法在宿主机执行**；核心矩阵/配置/命中处理逻辑已由 46 项单元测试覆盖，Mach-O 产物结构与 XNU ABI 已按 Apple 开源 XNU 源码逐项核对。真机首次使用建议按「高频已知函数装断点只计数 → 打印寄存器 → 只读矩阵 → 施加微小变换」顺序验证（与 DeepSeek 方案中的分阶段验证一致）。
@@ -238,7 +276,7 @@ VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/
 - **必须越狱 + 目标进程可写调试状态**：`ARM_DEBUG_STATE64` 与 Mach 异常端口在沙盒内受限；非越狱设备不可运行。
 - **版本相关偏移**：`SITE_RVA` / `PATTERN` / 寄存器号 / vtable RVA 必须针对目标 App 版本重新定位。
 - **硬件断点数量**：AArch64 提供 16 组 BVR/BCR，XNU 用户态通常开放前 6 组；本实现默认只用 `BRK_SLOT=0`。
-- **arm64e PAC / 链式修复**：`ANTI_DETECT` 的符号重绑定覆盖经典 `__la_symbol_ptr/__nl_symbol_ptr/__got`；在启用 chained fixups / `__auth_got` 签名指针的 arm64e 进程上建议设 `ANTI_DETECT=0`，或用 Theos 真机链编译并按需适配 PAC 签名。核心硬件断点功能不受影响。
+- **arm64e PAC / 链式修复**：`ANTI_DETECT` 的符号重绑定仅支持经典绑定（无 `LC_DYLD_CHAINED_FIXUPS`）的主可执行文件，并跳过 `__auth_got`；现代 arm64e 进程会自动跳过该功能（返回 0，不影响核心功能）。默认 `ANTI_DETECT=0`。
 - **GUI 范围**：已提供悬浮球 + 核心变换参数面板；PC 版的 ImGui/Esp/快捷键菜单尚未逐项移植，高级行为层（ACT / LOCK / RIDE / ESP）仍通过 `placehook.cfg` 配置。
 
 ---

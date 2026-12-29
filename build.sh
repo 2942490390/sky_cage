@@ -26,6 +26,11 @@ build_slice() {
         -o "$out" "${SRC[@]}"
 }
 
+# 交叉编译期 ABI 断言：结构尺寸/偏移/Mach 常量错误会在真机直接崩溃，构建前强制校验
+RESDIR="$("$CC" -print-resource-dir)"
+"$CC" -target "arm64-apple-ios${MIN_IOS}" -DSKY_CROSS_IOS -nostdinc \
+    -isystem "$RESDIR/include" -I"$ROOT/include" -fsyntax-only "$ROOT/tests/abi_check.c"
+
 mkdir -p "$BUILD/arm64" "$BUILD/arm64e"
 build_slice arm64  "$BUILD/arm64/sky_cage.dylib"
 python3 "$ROOT/tools/sign_adhoc.py" "$BUILD/arm64/sky_cage.dylib" --identifier sky_cage.dylib

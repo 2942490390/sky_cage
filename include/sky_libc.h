@@ -17,6 +17,9 @@
 #  include <string.h>
 #  include <unistd.h>
 #  include <time.h>
+#  if SKY_TARGET_APPLE
+#    include <sys/time.h>
+#  endif
 #  include <fcntl.h>
 #  include <sys/stat.h>
 #else

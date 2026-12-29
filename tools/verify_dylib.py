@@ -13,26 +13,23 @@ LC_LOAD_DYLIB = 0xC
 LC_BUILD_VERSION = 0x32
 LC_SEGMENT_64 = 0x19
 LC_CODE_SIGNATURE = 0x1D
+LC_SYMTAB = 0x2
 PLATFORM_IOS = 2
 CSMAGIC_CODEDIRECTORY = 0xFADE0C02
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 CS_ADHOC = 0x2
 
-ALLOWED_UNDEFS = {
-    "_mach_task_self", "_mach_port_allocate", "_mach_port_insert_right", "_mach_msg",
-    "_task_threads", "_thread_get_state", "_thread_set_state", "_thread_suspend",
-    "_thread_resume", "_task_set_exception_ports", "_task_get_exception_ports",
-    "_thread_get_exception_ports", "_vm_read_overwrite", "_vm_write", "_vm_protect",
-    "_vm_deallocate", "_pthread_create", "_pthread_detach", "_pthread_self",
-    "_pthread_equal", "___stack_chk_fail", "___stack_chk_guard",
-    "_dyld_get_image_count", "_dyld_get_image_header", "_dyld_get_image_name",
-    "_dyld_get_image_vmaddr_slide", "_sysctlbyname", "_gettimeofday",
-    "_fopen", "_fclose", "_fgets", "_fwrite", "_fprintf", "_fflush", "_fseek",
-    "_ftell", "_rewind", "_remove", "_snprintf", "_vsnprintf", "_sscanf",
-    "_strchr", "_strrchr", "_strstr", "_strlen", "_strcpy", "_strcmp", "_strncmp",
-    "_memset", "_memcpy", "_memcmp", "_malloc", "_free", "_atof", "_atoi",
-    "_strtoul", "_sqrtf", "_cosf", "_sinf", "_stat", "_usleep", "_sleep",
-    "_vm_page_size", "__dyld_start", "_mach_exc_server",
+# 这些符号在 iOS 上不存在或 ABI 不匹配，导入后会在 dlopen 阶段崩溃或运行期栈溢出
+FORBIDDEN_UNDEFS = {
+    "_mach_task_self",   # 应为数据符号 _mach_task_self_（mach_task_self() 是宏）
+    "_stat",             # 手写 Darwin struct stat 尺寸错误，会写越界破坏栈
+    "_vm_page_size",
+    "_pthread_equal",
+}
+# 运行期必须具备的导入符号
+REQUIRED_UNDEFS = {
+    "_mach_task_self_", "_objc_msgSend", "_pthread_threadid_np", "_access",
+    "_task_set_exception_ports", "_thread_info",
 }
 
 
@@ -48,6 +45,7 @@ def check_slice(data, label, errors):
     minos = None
     has_init = False
     cs_dataoff = cs_datasize = None
+    symtab = None
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<II", data, off)
         if cmd == LC_ID_DYLIB:
@@ -57,6 +55,8 @@ def check_slice(data, label, errors):
             errors.append(f"{label}: unexpected LC_LOAD_DYLIB dependency")
         elif cmd == LC_CODE_SIGNATURE:
             cs_dataoff, cs_datasize = struct.unpack_from("<II", data, off + 8)
+        elif cmd == LC_SYMTAB:
+            symtab = struct.unpack_from("<IIIIII", data, off)
         elif cmd == LC_BUILD_VERSION:
             has_build = True
             platform, minos_i, sdk_i = struct.unpack_from("<III", data, off + 8)
@@ -110,7 +110,22 @@ def check_slice(data, label, errors):
                     errors.append(f"{label}: {bad}/{ncode} CodeDirectory page hashes invalid")
                 sigident = cd[identoff:hashoff].rstrip(b"\x00").decode(errors="replace")
                 signing = f"ad-hoc({sigident}, {ncode} pages, {codelimit}B)"
-    print(f"  {label}: install_name={id_name} min_ios={minos} constructor={has_init} sig={signing}")
+    # 导入符号检查（避免 _mach_task_self 这类不存在的符号导致 dyld 加载崩溃）
+    undefs = set()
+    if symtab:
+        symoff, nsyms, stroff, strsize = symtab[2], symtab[3], symtab[4], symtab[5]
+        for i in range(nsyms):
+            strx, ntype, nsect, ndesc, nval = struct.unpack_from("<IBBHQ", data, symoff + i * 16)
+            if (ntype & 0x0E) == 0 and (ntype & 0x01) and strx < strsize:
+                end = data.index(b"\x00", stroff + strx)
+                undefs.add(data[stroff + strx:end].decode(errors="replace"))
+    bad = sorted(FORBIDDEN_UNDEFS & undefs)
+    if bad:
+        errors.append(f"{label}: forbidden imported symbols: {bad}")
+    missing = sorted(REQUIRED_UNDEFS - undefs)
+    if missing:
+        errors.append(f"{label}: missing required imported symbols: {missing}")
+    print(f"  {label}: install_name={id_name} min_ios={minos} constructor={has_init} sig={signing} imports={len(undefs)}")
 
 
 def main():

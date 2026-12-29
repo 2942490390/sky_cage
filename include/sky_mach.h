@@ -33,6 +33,7 @@
 #  include <mach/exception_types.h>
 #  include <mach/arm/thread_status.h>
 #  include <mach/thread_act.h>
+#  include <mach/thread_info.h>
 #  include <mach/vm_map.h>
 #  include <mach-o/dyld_images.h>
 #  include <mach-o/loader.h>
@@ -78,9 +79,13 @@ typedef void    *pthread_t;
 #define MACH_PORT_DEAD               0xffffffffu
 
 #define MACH_PORT_RIGHT_RECEIVE      1
-#define MACH_MSG_TYPE_MAKE_SEND      0x11
-#define MACH_MSG_TYPE_MOVE_SEND      0x12
-#define MACH_MSG_TYPE_MOVE_SEND_ONCE 0x15
+/* 以下必须与 XNU osfmk/mach/message.h 完全一致（16..22），写错会导致端口权限传递失败 */
+#define MACH_MSG_TYPE_MOVE_RECEIVE   16
+#define MACH_MSG_TYPE_MOVE_SEND      17
+#define MACH_MSG_TYPE_MOVE_SEND_ONCE 18
+#define MACH_MSG_TYPE_COPY_SEND      19
+#define MACH_MSG_TYPE_MAKE_SEND      20
+#define MACH_MSG_TYPE_MAKE_SEND_ONCE 21
 #define MACH_MSG_PORT_DESCRIPTOR     0
 
 #define MACH_MSGH_BITS(remote, local) (((remote) & 0x1fu) | (((local) & 0x1fu) << 8))
@@ -237,12 +242,22 @@ struct nlist_64 {
 #define INDIRECT_SYMBOL_LOCAL 0x80000000
 #define INDIRECT_SYMBOL_ABS   0x40000000
 
-/* ---- libc 补充声明（-nostdlib 交叉编译时使用） ---- */
-struct timeval { long tv_sec; long tv_usec; };
+/* ---- 补充 libc 声明（-nostdlib 交叉编译时使用） ----
+ * 注意 arm64 Darwin 的 struct timeval：tv_sec 为 8 字节，tv_usec 为 4 字节 + 4 字节对齐填充。
+ * 之前写成两个 long 会读错 tv_usec 的高 32 位。 */
+#ifdef SKY_CROSS_IOS
+struct timeval { long tv_sec; int32_t tv_usec; int32_t _sky_pad; };
 extern int gettimeofday(struct timeval *, void *);
+extern int access(const char *, int);
+#endif
 
-/* ---- Mach / dyld 函数 ---- */
-extern task_t    mach_task_self(void);
+/* ---- Mach / dyld 函数 ---- *
+ * 关键：XNU 中 mach_task_self() 是宏，展开为全局变量 mach_task_self_（libSystem 导出数据符号）。
+ * 不存在 _mach_task_self 函数，声明成函数会让 dyld 在加载期报 Symbol not found 直接崩溃。 */
+extern mach_port_t mach_task_self_;
+#ifndef mach_task_self
+#define mach_task_self() mach_task_self_
+#endif
 extern kern_return_t mach_port_allocate(task_t, mach_port_right_t, mach_port_name_t *);
 extern kern_return_t mach_port_insert_right(task_t, mach_port_name_t, mach_port_t, uint32_t);
 extern int mach_msg(void *, uint32_t, mach_msg_size_t, mach_msg_size_t,
@@ -266,63 +281,85 @@ extern kern_return_t vm_read_overwrite(vm_map_t, vm_address_t, mach_msg_size_t, 
                                        mach_msg_size_t *);
 extern kern_return_t vm_write(vm_map_t, vm_address_t, vm_address_t, mach_msg_size_t);
 extern kern_return_t vm_protect(vm_map_t, vm_address_t, mach_msg_size_t, boolean_t, vm_prot_t);
-extern void vm_deallocate(vm_map_t, vm_address_t, vm_size_t);
-extern vm_size_t vm_page_size;
+extern kern_return_t vm_deallocate(vm_map_t, vm_address_t, vm_size_t);
+extern kern_return_t mach_port_deallocate(task_t, mach_port_name_t);
+extern kern_return_t mach_port_destroy(task_t, mach_port_name_t);
+extern kern_return_t mach_port_mod_refs(task_t, mach_port_name_t, int, int);
+extern thread_t      mach_thread_self(void);
 
 extern pthread_t pthread_self(void);
 extern int pthread_equal(pthread_t, pthread_t);
 extern int pthread_create(pthread_t *, const void *, void *(*)(void *), void *);
 extern int pthread_detach(pthread_t);
+extern int pthread_threadid_np(pthread_t, uint64_t *);
+extern thread_t pthread_mach_thread_np(pthread_t);
+extern kern_return_t thread_info(thread_t, int, int *, mach_msg_type_number_t *);
 extern uint32_t _dyld_image_count(void);
 extern const struct mach_header *_dyld_get_image_header(uint32_t);
 extern const char *_dyld_get_image_name(uint32_t);
 extern intptr_t _dyld_get_image_vmaddr_slide(uint32_t);
 extern int sysctlbyname(const char *, void *, size_t *, const void *, size_t);
-#ifdef SKY_CROSS_IOS
-struct stat {
-    uint64_t st_dev; uint64_t st_ino; uint64_t st_nlink; uint32_t st_mode;
-    uint32_t st_uid; uint32_t st_gid; uint64_t st_rdev; uint64_t st_size;
-    uint64_t st_atime; uint64_t st_mtime; uint64_t st_ctime;
-};
-extern int stat(const char *, struct stat *);
-#endif
+/* 注意：不声明 struct stat —— Linux 交叉编译下手写 Darwin stat 极易尺寸错误导致栈溢出，
+ * 运行期改用 access()/fopen() 判断文件，彻底不调用 stat()。 */
 #endif /* SKY_HAS_APPLE_SDK */
 
-/* ------------------------------------------------------------------ 通用 Mach 消息布局 */
+/* ---- 两种构建（交叉 / Apple SDK）共用的常量与结构 ---- */
+/* arm64 iOS 页大小固定 16KB；不引用 vm_page_size 数据符号以减少动态依赖 */
+#ifndef SKY_PAGE_SIZE
+#define SKY_PAGE_SIZE 0x4000ULL
+#endif
+#ifndef THREAD_IDENTIFIER_INFO
+#define THREAD_IDENTIFIER_INFO 4
+#endif
+/* 与 XNU struct thread_identifier_info 一致（24 字节） */
 typedef struct {
-    mach_msg_bits_t   msgh_bits;
-    mach_msg_size_t   msgh_size;
-    mach_port_t       msgh_remote_port;
-    mach_port_t       msgh_local_port;
-    mach_msg_id_t     msgh_id;
-} sky_mach_msg_header_t;
+    uint64_t thread_id;
+    uint64_t thread_handle;
+    uint64_t dispatch_qaddr;
+} sky_thread_ident_info_t;
+
+/* ------------------------------------------------------------------ 通用 Mach 消息布局 */
+/* 与 XNU mach_msg_header_t 完全一致：24 字节（含 msgh_voucher_port） */
+typedef struct {
+    mach_msg_bits_t   msgh_bits;        /* 0x00 */
+    mach_msg_size_t   msgh_size;        /* 0x04 */
+    mach_port_t       msgh_remote_port; /* 0x08 */
+    mach_port_t       msgh_local_port;  /* 0x0C */
+    mach_port_t       msgh_voucher_port;/* 0x10 */
+    mach_msg_id_t     msgh_id;          /* 0x14 */
+} sky_mach_msg_header_t;                /* 0x18 */
 
 /*
- * catch_mach_exception_raise (EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES) 请求：
- *   head(24) + body(4) + thread desc(12) + task desc(12) + NDR(8) ...
- * thread 端口名固定在 offset 0x20，不依赖 int64 code 的对齐方式。
+ * catch_mach_exception_raise (EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES) 请求，
+ * 与 MIG 生成的 __Request__mach_exception_raise_t 完全一致：
+ *   head(24) + body(4) + thread desc(12) + task desc(12) + NDR(8) + exception(4)
+ *   + codeCnt(4) + pad(4) + int64_t code[2](16) = 88 字节。
+ * mach_msg_port_descriptor_t 布局：name(4) + pad1(4) + pad2:16|disposition:8|type:8(4)
  */
 typedef struct {
-    sky_mach_msg_header_t head;        /* 0x00 */
-    uint32_t msgh_body_count;          /* 0x18 */
-    uint32_t thread_desc_type;         /* 0x1C (pad1:24 | type:8) */
-    uint32_t thread_port;              /* 0x20 */
-    uint32_t thread_disp;              /* 0x24 */
-    uint32_t task_desc_type;           /* 0x28 */
-    uint32_t task_port;                /* 0x2C */
-    uint32_t task_disp;                /* 0x30 */
-    sky_ndr_t ndr;                     /* 0x34 */
-    int32_t  exception;                /* 0x3C */
-    uint32_t codeCnt;                  /* 0x40 */
-    uint8_t  code[16];                 /* 0x44 (int64 code[2]) */
-} sky_exc_request_t;
+    uint32_t name;          /* port name */
+    uint32_t pad1;
+    uint32_t disp_type;     /* pad2:16 | disposition:8 | type:8 */
+} sky_msg_port_desc_t;      /* 12 bytes */
 
-/* MIG 回复：__Reply__mach_exception_raise_t */
 typedef struct {
-    sky_mach_msg_header_t head;        /* 0x00 */
-    sky_ndr_t ndr;                     /* 0x18 */
-    kern_return_t retCode;             /* 0x20 */
-} sky_exc_reply_t;
+    sky_mach_msg_header_t head;     /* 0x00 */
+    uint32_t              msgh_body_count; /* 0x18 */
+    sky_msg_port_desc_t   thread;   /* 0x1C (name @ 0x1C) */
+    sky_msg_port_desc_t   task;     /* 0x28 (name @ 0x28) */
+    sky_ndr_t             ndr;      /* 0x34 */
+    int32_t               exception;/* 0x3C */
+    uint32_t              codeCnt;  /* 0x40 */
+    uint32_t              pad0;     /* 0x44 */
+    int64_t               code[2];  /* 0x48 */
+} sky_exc_request_t;                /* 0x58 = 88 bytes */
+
+/* MIG 回复：__Reply__mach_exception_raise_t = head(24) + NDR(8) + retCode(4) */
+typedef struct {
+    sky_mach_msg_header_t head;     /* 0x00 */
+    sky_ndr_t             ndr;      /* 0x18 */
+    kern_return_t         retCode;  /* 0x20 */
+} sky_exc_reply_t;                  /* 0x24 = 36 bytes */
 
 #define SKY_EXC_MSG_ID      2405       /* mach_exc subsystem 2405, routine 0 */
 #define SKY_MIG_REPLY_ID    100

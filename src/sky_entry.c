@@ -53,6 +53,22 @@ static void resolve_paths(SkyCfg *c)
     snprintf(c->state_path, sizeof(c->state_path), "%s/placehook_state.txt", dir);
 }
 
+#if SKY_TARGET_APPLE
+/*
+ * 延迟引导线程：constructor 执行时进程往往处于 dlopen/dyld 加载上下文，
+ * 直接在这里注册 Mach 异常端口 / 创建 UI 风险较高。统一延后 250ms 在独立线程里启动，
+ * constructor 本身只做配置文件读取（纯 libc 文件 IO）。
+ */
+static void *sky_bootstrap_thread(void *arg)
+{
+    (void)arg;
+    usleep(250000);
+    sky_hwbrk_start(&g_env);
+    sky_ui_start();
+    return NULL;
+}
+#endif
+
 int sky_cage_main(void)
 {
     if (g_inited) return 1;
@@ -74,8 +90,13 @@ int sky_cage_main(void)
     g_env.state = &g_state;
 
 #if SKY_TARGET_APPLE
-    sky_hwbrk_start(&g_env);
-    sky_ui_start();
+    pthread_t th = NULL;
+    if (pthread_create(&th, NULL, sky_bootstrap_thread, NULL) == 0) {
+        pthread_detach(th);
+    } else {
+        sky_hwbrk_start(&g_env);
+        sky_ui_start();
+    }
     return 1;
 #else
     return 1;

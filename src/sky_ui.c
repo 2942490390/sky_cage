@@ -30,7 +30,12 @@ typedef void (*IMP)(void);
 
 extern Class     objc_getClass(const char *);
 extern SEL       sel_registerName(const char *);
-extern void     *objc_msgSend;
+/*
+ * 关键修复：objc_msgSend 必须是「函数」声明。
+ * 若写成 extern void *objc_msgSend;（变量），编译器会先从 GOT 取出符号地址，
+ * 再把这个地址处的机器码前 8 字节当成函数指针读取并 blr -> 任何 UI 调用立即崩溃。
+ */
+extern void      objc_msgSend(void);
 extern Class     objc_allocateClassPair(Class, const char *, unsigned long);
 extern int       class_addMethod(Class, SEL, IMP, const char *);
 extern void      objc_registerClassPair(Class);
@@ -67,11 +72,16 @@ static inline void vmsg1(id o, const char *s, id a) {
 static inline void vmsg_d(id o, const char *s, double a) {
     ((void (*)(id, SEL, double))objc_msgSend)(o, S(s), a);
 }
+/* UISlider 的 value/minimumValue/maximumValue 是 float 而非 CGFloat(double)，
+ * 用 double 签名调用会读错浮点寄存器导致值恒为 0。 */
+static inline void vmsg_f(id o, const char *s, float a) {
+    ((void (*)(id, SEL, float))objc_msgSend)(o, S(s), a);
+}
+static inline float fmsg0(id o, const char *s) {
+    return ((float (*)(id, SEL))objc_msgSend)(o, S(s));
+}
 static inline void vmsg_i(id o, const char *s, long a) {
     ((void (*)(id, SEL, long))objc_msgSend)(o, S(s), a);
-}
-static inline double dmsg0(id o, const char *s) {
-    return ((double (*)(id, SEL))objc_msgSend)(o, S(s));
 }
 static inline long lmsg0(id o, const char *s) {
     return ((long (*)(id, SEL))objc_msgSend)(o, S(s));
@@ -124,6 +134,7 @@ static char g_ui_diag[192] = "not-started";
 const char *sky_ui_diag(void) { return g_ui_diag; }
 static void ui_diag(const char *s)
 {
+    if (strcmp(g_ui_diag, s) == 0) return;   /* 状态未变化不重复写文件 */
     snprintf(g_ui_diag, sizeof(g_ui_diag), "%s", s);
     /* 独立诊断文件：即使硬件断点看门狗未启动也能看到 UI 初始化卡在哪一步 */
     SkyCfg *cfg = sky_cage_get_cfg();
@@ -176,15 +187,15 @@ static void imp_slider(id self, SEL _cmd, id sender)
     SkyCfg *cfg = sky_cage_get_cfg();
     if (!cfg || !sender) return;
     long tag = lmsg0(sender, "tag");
-    double v = dmsg0(sender, "value");
+    float v = fmsg0(sender, "value");
     switch (tag) {
-        case TAG_SCALE: cfg->scale = (float)v; break;
-        case TAG_YAW:   cfg->yaw   = (float)v; break;
-        case TAG_PITCH: cfg->pitch = (float)v; break;
-        case TAG_ROLL:  cfg->roll  = (float)v; break;
-        case TAG_DX:    cfg->dx    = (float)v; break;
-        case TAG_DY:    cfg->dy    = (float)v; break;
-        case TAG_DZ:    cfg->dz    = (float)v; break;
+        case TAG_SCALE: cfg->scale = v; break;
+        case TAG_YAW:   cfg->yaw   = v; break;
+        case TAG_PITCH: cfg->pitch = v; break;
+        case TAG_ROLL:  cfg->roll  = v; break;
+        case TAG_DX:    cfg->dx    = v; break;
+        case TAG_DY:    cfg->dy    = v; break;
+        case TAG_DZ:    cfg->dz    = v; break;
         default: return;
     }
     for (int i = 0; i < SKY_SLIDER_N; i++) {
@@ -226,7 +237,7 @@ static void imp_button(id self, SEL _cmd, id sender)
             id slider = ((id (*)(id, SEL, long))objc_msgSend)(g_panel, S("viewWithTag:"), 100 + k_sliders[i].tag);
             double v = 0.0;
             if (k_sliders[i].tag == TAG_SCALE) v = 1.0;
-            if (slider) vmsg_d(slider, "setValue:", v);
+            if (slider) vmsg_f(slider, "setValue:", (float)v);
             if (g_val_label[i]) {
                 char buf[48]; snprintf(buf, sizeof(buf), "%.2f", v);
                 vmsg1(g_val_label[i], "setText:", str(buf));
@@ -252,9 +263,9 @@ static id make_slider(int tag, double x, double y, double w, double minv, double
 {
     id sl = msg_rect(msg_cls(C("UISlider"), "alloc"), "initWithFrame:", mkrect(x, y, w, 26));
     vmsg_i(sl, "setTag:", 100 + tag);
-    vmsg_d(sl, "setMinimumValue:", minv);
-    vmsg_d(sl, "setMaximumValue:", maxv);
-    vmsg_d(sl, "setValue:", val);
+    vmsg_f(sl, "setMinimumValue:", (float)minv);
+    vmsg_f(sl, "setMaximumValue:", (float)maxv);
+    vmsg_f(sl, "setValue:", (float)val);
     ((void (*)(id, SEL, id, SEL, unsigned long))objc_msgSend)(
         sl, S("addTarget:action:forControlEvents:"), g_controller,
         S("sliderChanged:"), (unsigned long)UIControlEventValueChanged);
@@ -318,10 +329,24 @@ static id active_window(void)
     return NULL;
 }
 
+static int ui_classes_ready(void)
+{
+    static const char *names[] = {
+        "UIApplication", "UIWindow", "UIView", "UILabel", "UIButton", "UISlider",
+        "UISwitch", "UIScreen", "UIFont", "UIColor", "NSString",
+        "UIPanGestureRecognizer", "UITapGestureRecognizer"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (!objc_getClass(names[i])) return 0;
+    }
+    return dispatch_get_main_queue() != NULL;
+}
+
 static void build_ui(void *unused)
 {
     (void)unused;
     if (g_ui_ready) return;
+    if (!ui_classes_ready()) { ui_diag("UIKit classes not ready"); return; }
     Class cls_view = C("UIView"), cls_ns = C("NSObject");
     if (!cls_view || !cls_ns) { ui_diag("missing UIKit classes"); return; }
     ui_diag("build_ui: controller");
@@ -346,7 +371,9 @@ static void build_ui(void *unused)
 
     /* 屏幕尺寸 */
     id screen = msg_cls(C("UIScreen"), "mainScreen");
+    if (!screen) { ui_diag("no UIScreen"); return; }
     CGRect sb = rectmsg0(screen, "bounds");
+    if (sb.size.width < 100.0 || sb.size.height < 100.0) { ui_diag("bad screen bounds"); return; }
 
     /* 直接挂载到游戏当前 keyWindow（参考已验证的 FloatingWindowDylib 方案） */
     ui_diag("build_ui: find active window");
@@ -358,6 +385,7 @@ static void build_ui(void *unused)
     double ball_s = 56.0;
     g_ball = msg_rect(msg_cls(cls_view, "alloc"), "initWithFrame:",
                       mkrect(16, 120, ball_s, ball_s));
+    if (!g_ball) { ui_diag("ball alloc failed"); return; }
     vmsg1(g_ball, "setBackgroundColor:", msg_rgb(0.08, 0.10, 0.12, 0.88));
     vmsg_i(g_ball, "setUserInteractionEnabled:", 1);
     id ball_layer = msg0(g_ball, "layer");
@@ -366,7 +394,7 @@ static void build_ui(void *unused)
     id border_col = msg0(msg_rgb(0.15, 0.95, 0.55, 1.0), "CGColor");
     vmsg1(ball_layer, "setBorderColor:", border_col);
     id ball_txt = make_label("SC", 0, 15, ball_s, 26, 16.0);
-    vmsg1(g_ball, "addSubview:", ball_txt);
+    if (ball_txt) vmsg1(g_ball, "addSubview:", ball_txt);
 
     g_pan_ball = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
         msg_cls(C("UIPanGestureRecognizer"), "alloc"), S("initWithTarget:action:"),
@@ -383,6 +411,7 @@ static void build_ui(void *unused)
     double px = (sb.size.width - pw) / 2.0;
     double py = (sb.size.height - ph) / 2.0;
     g_panel = msg_rect(msg_cls(cls_view, "alloc"), "initWithFrame:", mkrect(px, py, pw, ph));
+    if (!g_panel) { ui_diag("panel alloc failed"); return; }
     vmsg1(g_panel, "setBackgroundColor:", msg_rgb(0.07, 0.08, 0.10, 0.94));
     vmsg_i(g_panel, "setUserInteractionEnabled:", 1);
     vmsg_d(msg0(g_panel, "layer"), "setCornerRadius:", 14.0);
@@ -390,6 +419,7 @@ static void build_ui(void *unused)
 
     /* 标题栏（可拖动） */
     id hdr = msg_rect(msg_cls(cls_view, "alloc"), "initWithFrame:", mkrect(0, 0, pw, 44));
+    if (!hdr) { ui_diag("header alloc failed"); return; }
     vmsg1(hdr, "setBackgroundColor:", msg_rgb(0.12, 0.28, 0.24, 0.95));
     vmsg_i(hdr, "setUserInteractionEnabled:", 1);
     vmsg1(hdr, "addSubview:", make_label("sky_cage iOS  v1.3.54", 8, 8, pw - 16, 28, 15.0));
@@ -489,6 +519,7 @@ static void *status_thread(void *arg)
     (void)arg;
     for (;;) {
         usleep(500000);
+        if (g_ui_stopping) break;
         if (!g_ui_ready) continue;
         dispatch_async_f(dispatch_get_main_queue(), NULL, keep_in_front);
     }
@@ -500,13 +531,9 @@ static void *ui_init_thread(void *arg)
     (void)arg;
     for (;;) {
         if (g_ui_ready || g_ui_stopping) break;
-        Class app = objc_getClass("UIApplication");
-        Class win = objc_getClass("UIWindow");
-        Class view = objc_getClass("UIView");
-        void *mq = dispatch_get_main_queue();
-        if (app && win && view && mq) {
+        if (ui_classes_ready()) {
             ui_diag("UIKit ready -> main queue");
-            dispatch_async_f(mq, NULL, build_ui);
+            dispatch_async_f(dispatch_get_main_queue(), NULL, build_ui);
             /* 等待 build_ui 在主线程完成 */
             for (int i = 0; i < 20 && !g_ui_ready && !g_ui_stopping; i++) usleep(100000);
             if (g_ui_ready) break;
