@@ -27,6 +27,7 @@ typedef struct __sky_FILE FILE;
 extern FILE *fopen(const char *, const char *);
 extern char *fgets(char *, int, FILE *);
 extern char *strchr(const char *, int);
+extern char *strstr(const char *, const char *);
 extern int   vsnprintf(char *, size_t, const char *, va_list);
 extern int   fclose(FILE *);
 extern size_t fread(void *, size_t, size_t, FILE *);

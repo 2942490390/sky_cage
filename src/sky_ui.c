@@ -119,7 +119,20 @@ static int g_ui_attempts = 0;
 static char g_ui_diag[192] = "not-started";
 
 const char *sky_ui_diag(void) { return g_ui_diag; }
-static void ui_diag(const char *s) { snprintf(g_ui_diag, sizeof(g_ui_diag), "%s", s); }
+static void ui_diag(const char *s)
+{
+    snprintf(g_ui_diag, sizeof(g_ui_diag), "%s", s);
+    /* 独立诊断文件：即使硬件断点看门狗未启动也能看到 UI 初始化卡在哪一步 */
+    SkyCfg *cfg = sky_cage_get_cfg();
+    if (cfg && cfg->cfg_path[0]) {
+        char path[560];
+        snprintf(path, sizeof(path), "%s", cfg->cfg_path);
+        char *p = strstr(path, "placehook.cfg");
+        if (p) { memcpy(p, "placehook_ui.txt", 16); p[16] = 0; }
+        FILE *fp = fopen(path, "w");
+        if (fp) { fprintf(fp, "%s\n", s); fflush(fp); fclose(fp); }
+    }
+}
 
 /* IMP：悬浮球拖动 */
 static void imp_pan_ball(id self, SEL _cmd, id gesture)
@@ -259,6 +272,27 @@ static id make_button(const char *title, int tag, double x, double y, double w, 
     return btn;
 }
 
+/*
+ * 自定义 UIWindow 子类的 hitTest:withEvent:：
+ * 只有悬浮球和展开的面板接收触摸，其余区域返回 nil -> UIKit 自动穿透到下层游戏窗口。
+ * 注意：不能把 window.userInteractionEnabled 设为 NO，否则 UIView hitTest 会直接返回 nil，
+ * 连悬浮球自身也无法点击。
+ */
+static id imp_window_hittest(id self, SEL _cmd, CGPoint pt, id event)
+{
+    (void)self; (void)_cmd;
+    id hit = NULL;
+    if (g_ball) {
+        hit = ((id (*)(id, SEL, CGPoint, id))objc_msgSend)(g_ball, S("hitTest:withEvent:"), pt, event);
+        if (hit) return hit;
+    }
+    if (g_panel && g_panel_visible) {
+        hit = ((id (*)(id, SEL, CGPoint, id))objc_msgSend)(g_panel, S("hitTest:withEvent:"), pt, event);
+        if (hit) return hit;
+    }
+    return NULL;
+}
+
 static void build_ui(void *unused)
 {
     (void)unused;
@@ -270,15 +304,18 @@ static void build_ui(void *unused)
 
     /* 动态创建 target controller 类，挂上 IMP */
     cls_ns = objc_getClass("NSObject");
-    Class ctrl_cls = objc_allocateClassPair(cls_ns, "SkyCageUIController", 0);
-    if (ctrl_cls) {
-        class_addMethod(ctrl_cls, S("panBall:"),         (IMP)imp_pan_ball,  "v24@0:8@16");
-        class_addMethod(ctrl_cls, S("panPanel:"),        (IMP)imp_pan_panel, "v24@0:8@16");
-        class_addMethod(ctrl_cls, S("tapBall:"),         (IMP)imp_tap_ball,  "v24@0:8@16");
-        class_addMethod(ctrl_cls, S("sliderChanged:"),   (IMP)imp_slider,    "v24@0:8@16");
-        class_addMethod(ctrl_cls, S("switchChanged:"),   (IMP)imp_switch,    "v24@0:8@16");
-        class_addMethod(ctrl_cls, S("buttonTapped:"),    (IMP)imp_button,    "v24@0:8@16");
-        objc_registerClassPair(ctrl_cls);
+    Class ctrl_cls = objc_getClass("SkyCageUIController");
+    if (!ctrl_cls) {
+        ctrl_cls = objc_allocateClassPair(cls_ns, "SkyCageUIController", 0);
+        if (ctrl_cls) {
+            class_addMethod(ctrl_cls, S("panBall:"),         (IMP)imp_pan_ball,  "v24@0:8@16");
+            class_addMethod(ctrl_cls, S("panPanel:"),        (IMP)imp_pan_panel, "v24@0:8@16");
+            class_addMethod(ctrl_cls, S("tapBall:"),         (IMP)imp_tap_ball,  "v24@0:8@16");
+            class_addMethod(ctrl_cls, S("sliderChanged:"),   (IMP)imp_slider,    "v24@0:8@16");
+            class_addMethod(ctrl_cls, S("switchChanged:"),   (IMP)imp_switch,    "v24@0:8@16");
+            class_addMethod(ctrl_cls, S("buttonTapped:"),    (IMP)imp_button,    "v24@0:8@16");
+            objc_registerClassPair(ctrl_cls);
+        }
     }
     g_controller = msg0(msg_cls(ctrl_cls ? ctrl_cls : cls_ns, "alloc"), "init");
 
@@ -286,15 +323,42 @@ static void build_ui(void *unused)
     id screen = msg_cls(C("UIScreen"), "mainScreen");
     CGRect sb = rectmsg0(screen, "bounds");
 
-    /* 顶层穿透 window */
+    /* 动态创建穿透型 UIWindow 子类 */
+    Class win_cls = objc_getClass("SkyCageOverlayWindow");
+    if (!win_cls) {
+        win_cls = objc_allocateClassPair(cls_window, "SkyCageOverlayWindow", 0);
+        if (win_cls) {
+            class_addMethod(win_cls, S("hitTest:withEvent:"), (IMP)imp_window_hittest, "@24@0:8{CGPoint=dd}16@24");
+            objc_registerClassPair(win_cls);
+        }
+    }
+
+    /* iOS 13+ Scene 绑定：必须关联到 UIWindowScene，否则窗口可能不显示 */
     ui_diag("build_ui: alloc window");
-    g_window = msg_rect(msg_cls(cls_window, "alloc"), "initWithFrame:", sb);
+    int scene_bound = 0;
+    id app = ((id (*)(Class, SEL))objc_msgSend)(C("UIApplication"), S("sharedApplication"));
+    if (app && C("UIWindowScene")) {
+        id scenes = msg0(app, "connectedScenes");
+        id scene = scenes ? msg0(scenes, "anyObject") : NULL;
+        if (scene && ((int (*)(id, SEL, Class))objc_msgSend)(scene, S("isKindOfClass:"), C("UIWindowScene"))) {
+            g_window = ((id (*)(id, SEL, id))objc_msgSend)(
+                msg_cls(win_cls ? win_cls : cls_window, "alloc"),
+                S("initWithWindowScene:"), scene);
+            if (g_window) {
+                ((void (*)(id, SEL, CGRect))objc_msgSend)(g_window, S("setFrame:"), sb);
+                scene_bound = 1;
+            }
+        }
+    }
+    if (!g_window) {
+        g_window = msg_rect(msg_cls(win_cls ? win_cls : cls_window, "alloc"), "initWithFrame:", sb);
+    }
     if (!g_window) { ui_diag("window alloc failed"); return; }
-    ui_diag("build_ui: window created");
+    ui_diag(scene_bound ? "build_ui: window created (scene)" : "build_ui: window created (frame)");
     vmsg_d(g_window, "setWindowLevel:", UIWindowLevelAlert + 1000.0);
     vmsg1(g_window, "setBackgroundColor:", msg_rgb(0, 0, 0, 0));
-    ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setHidden:"), 0);
-    ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setUserInteractionEnabled:"), 0);   /* 非控件区域触摸穿透到游戏 */
+    ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setUserInteractionEnabled:"), 1);
+    /* 先隐藏，待子视图全部装配完毕后再显示 */
 
     /* 悬浮球 */
     double ball_s = 56.0;
@@ -386,8 +450,10 @@ static void build_ui(void *unused)
     vmsg1(g_panel, "addSubview:", make_button("隐藏", TAG_BTN_HIDE,  200, by, 86, 34));
 
     vmsg1(g_window, "addSubview:", g_panel);
+    /* 子视图装配完毕后显示窗口 */
+    ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setHidden:"), 0);
     g_ui_ready = 1;
-    ui_diag("OK (ball+panel visible)");
+    snprintf(g_ui_diag, sizeof(g_ui_diag), "OK (ball+panel visible, scene=%d, level=3000)", scene_bound);
 }
 
 static void refresh_status(void *unused)

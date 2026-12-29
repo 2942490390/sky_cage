@@ -179,7 +179,8 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
   - `重置`：恢复 `SCALE=1`、旋转与位移全 0；
   - `隐藏`：收起面板（悬浮球仍在，可再次点击展开）；
 - 状态行每 0.5s 刷新 `armed / hits / applied / threads / scale`；
-- 独立 `UIWindow`（`windowLevel=3000`），非控件区域 `userInteractionEnabled=NO`，触摸穿透到游戏，不影响操作。
+- 独立 `UIWindow`（`windowLevel=3000`）：iOS 13+ 自动绑定 `UIWindowScene`，自定义 `hitTest:withEvent:` 只让悬浮球/面板接收触摸，其余区域穿透到游戏；
+- 若界面未出现，可查看同目录 `placehook_ui.txt`（记录 UI 初始化每一步状态）与 `placehook_state.txt` 中的 `ui=` 字段。
 
 > 界面通过 Objective-C 运行时直接调用 UIKit（`objc_msgSend`），无需 Apple SDK 或 Objective-C 源文件；若宿主进程未加载 UIKit，界面会自动跳过，不影响核心 Hook 功能。
 
