@@ -6,5 +6,6 @@
 
 int  sky_ui_start(void);
 void sky_ui_stop(void);
+const char *sky_ui_diag(void);
 
 #endif

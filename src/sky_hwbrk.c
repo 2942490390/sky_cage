@@ -125,6 +125,7 @@ int sky_handle_breakpoint(SkyHookEnv *env, const SkyRegs *regs, int *reason)
 #if SKY_HAS_APPLE_SDK
 
 #include "sky_rebind.h"
+#include "sky_ui.h"
 
 #define SKY_STEP_MAX 128
 
@@ -482,6 +483,9 @@ static void write_state(SkyHookEnv *env)
     fprintf(fp, "act=%s bind_idx=%d binds=%llu objB=%016llX anti_detect=%d rej='%s'\n",
             sky_act_name(c->act), c->bind_idx, (unsigned long long)s->binds,
             (unsigned long long)s->objB, c->anti_detect, c->rej);
+#if SKY_HAS_APPLE_SDK
+    fprintf(fp, "ui='%s'\n", sky_ui_diag());
+#endif
     fflush(fp);
     fclose(fp);
 }

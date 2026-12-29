@@ -113,7 +113,13 @@ static id g_pan_ball = NULL;
 static id g_tap_ball = NULL;
 static id g_pan_panel = NULL;
 static int g_ui_ready = 0;
+static int g_ui_stopping = 0;
 static int g_panel_visible = 0;
+static int g_ui_attempts = 0;
+static char g_ui_diag[192] = "not-started";
+
+const char *sky_ui_diag(void) { return g_ui_diag; }
+static void ui_diag(const char *s) { snprintf(g_ui_diag, sizeof(g_ui_diag), "%s", s); }
 
 /* IMP：悬浮球拖动 */
 static void imp_pan_ball(id self, SEL _cmd, id gesture)
@@ -258,7 +264,9 @@ static void build_ui(void *unused)
     (void)unused;
     if (g_ui_ready) return;
     Class cls_window = C("UIWindow"), cls_view = C("UIView"), cls_ns = C("NSObject");
-    if (!cls_window || !cls_view || !cls_ns) return;
+    if (!cls_window || !cls_view || !cls_ns) { ui_diag("missing UIKit classes"); return; }
+    ui_diag("build_ui: controller");
+    g_ui_attempts++;
 
     /* 动态创建 target controller 类，挂上 IMP */
     cls_ns = objc_getClass("NSObject");
@@ -279,7 +287,10 @@ static void build_ui(void *unused)
     CGRect sb = rectmsg0(screen, "bounds");
 
     /* 顶层穿透 window */
+    ui_diag("build_ui: alloc window");
     g_window = msg_rect(msg_cls(cls_window, "alloc"), "initWithFrame:", sb);
+    if (!g_window) { ui_diag("window alloc failed"); return; }
+    ui_diag("build_ui: window created");
     vmsg_d(g_window, "setWindowLevel:", UIWindowLevelAlert + 1000.0);
     vmsg1(g_window, "setBackgroundColor:", msg_rgb(0, 0, 0, 0));
     ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setHidden:"), 0);
@@ -376,6 +387,7 @@ static void build_ui(void *unused)
 
     vmsg1(g_window, "addSubview:", g_panel);
     g_ui_ready = 1;
+    ui_diag("OK (ball+panel visible)");
 }
 
 static void refresh_status(void *unused)
@@ -404,17 +416,42 @@ static void *status_thread(void *arg)
     return NULL;
 }
 
+static void *ui_init_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        if (g_ui_ready || g_ui_stopping) break;
+        Class app = objc_getClass("UIApplication");
+        Class win = objc_getClass("UIWindow");
+        Class view = objc_getClass("UIView");
+        void *mq = dispatch_get_main_queue();
+        if (app && win && view && mq) {
+            ui_diag("UIKit ready -> main queue");
+            dispatch_async_f(mq, NULL, build_ui);
+            /* 等待 build_ui 在主线程完成 */
+            for (int i = 0; i < 20 && !g_ui_ready && !g_ui_stopping; i++) usleep(100000);
+            if (g_ui_ready) break;
+        } else {
+            ui_diag("waiting for UIKit");
+        }
+        usleep(300000);   /* 持续重试：插件可能先于 UIKit 初始化被加载 */
+    }
+    return NULL;
+}
+
 int sky_ui_start(void)
 {
-    if (!C("UIWindow") || !C("UIView") || !objc_getClass("UIApplication")) return 0;
-    dispatch_async_f(dispatch_get_main_queue(), NULL, build_ui);
+    ui_diag("starting");
     void *th = NULL;
+    if (pthread_create(&th, NULL, ui_init_thread, NULL) == 0) pthread_detach(th);
     if (pthread_create(&th, NULL, status_thread, NULL) == 0) pthread_detach(th);
     return 1;
 }
 
 void sky_ui_stop(void)
 {
+    g_ui_stopping = 1;
     if (g_window) ((void (*)(id, SEL, int))objc_msgSend)(g_window, S("setHidden:"), 1);
     g_ui_ready = 0;
+    ui_diag("stopped");
 }
