@@ -41,7 +41,7 @@ typedef struct {
 int  sky_handle_breakpoint(SkyHookEnv *env, const SkyRegs *regs, int *reason);
 
 /* 运行期（仅 iOS/Mach 目标有效） */
-#if SKY_HAS_APPLE_SDK
+#if SKY_TARGET_APPLE
 int      sky_hwbrk_start(SkyHookEnv *env);
 void     sky_hwbrk_stop(void);
 int      sky_hwbrk_arm_all(SkyHookEnv *env);

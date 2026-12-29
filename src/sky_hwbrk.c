@@ -122,7 +122,7 @@ int sky_handle_breakpoint(SkyHookEnv *env, const SkyRegs *regs, int *reason)
 
 /* ================================================================== iOS Mach 运行期 */
 
-#if SKY_HAS_APPLE_SDK
+#if SKY_TARGET_APPLE
 
 #include "sky_rebind.h"
 #include "sky_ui.h"
@@ -249,7 +249,7 @@ int sky_hwbrk_arm_all(SkyHookEnv *env)
     pthread_t me = pthread_self();
     for (mach_msg_type_number_t i = 0; i < count; i++) {
         thread_t th = threads[i];
-        if (pthread_equal(me, (pthread_t)th)) continue;   /* 跳过异常服务线程 */
+        if (pthread_equal(me, (pthread_t)(uintptr_t)th)) continue;   /* 跳过异常服务线程 */
         thread_suspend(th);
         if (arm_thread_debug(th, env->site_addr, env->cfg->bcr_value, env->cfg->brk_slot)) ok++;
         else fail++;
@@ -483,7 +483,7 @@ static void write_state(SkyHookEnv *env)
     fprintf(fp, "act=%s bind_idx=%d binds=%llu objB=%016llX anti_detect=%d rej='%s'\n",
             sky_act_name(c->act), c->bind_idx, (unsigned long long)s->binds,
             (unsigned long long)s->objB, c->anti_detect, c->rej);
-#if SKY_HAS_APPLE_SDK
+#if SKY_TARGET_APPLE
     fprintf(fp, "ui='%s'\n", sky_ui_diag());
 #endif
     fflush(fp);
@@ -579,4 +579,4 @@ void sky_hwbrk_stop(void)
     env->state->armed = 0;
 }
 
-#endif /* SKY_HAS_APPLE_SDK */
+#endif /* SKY_TARGET_APPLE */

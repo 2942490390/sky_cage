@@ -1,16 +1,13 @@
 /*
  * sky_mach.h - 自包含 Mach / AArch64 调试 ABI 声明
  *
- * 设计目标：
- *   1. 在 iOS / macOS (__APPLE__) 下直接使用系统 SDK 的真实定义；
- *   2. 在 Linux 交叉编译环境（clang -target arm64-apple-ios + lld，无 Apple SDK）
- *      下提供与 XNU 二进制 ABI 完全一致的等价声明，用于构建真实的 Mach-O dylib。
+ * 两个正交条件：
+ *   SKY_TARGET_APPLE  是否为 Apple 目标平台（clang -target *-apple-ios 会定义 __APPLE__）。
+ *                     决定「是否编译运行期 Mach/UI 实现」。
+ *   SKY_HAS_APPLE_SDK 是否可包含真实 Apple SDK 头文件（<mach/mach.h> 存在）。
+ *                     仅决定「使用 SDK 头文件还是使用本文件内联的等价 ABI 声明」。
  *
- * 参考：apple-oss-distributions/xnu
- *   osfmk/mach/arm/thread_status.h      ARM_THREAD_STATE64=6, ARM_DEBUG_STATE64=15
- *   osfmk/mach/arm/_structs.h           _STRUCT_ARM_THREAD_STATE64 / _STRUCT_ARM_DEBUG_STATE64
- *   osfmk/mach/exception_types.h        EXCEPTION_DEFAULT / EXCEPTION_STATE / MACH_EXCEPTION_CODES
- *   osfmk/mach/ndr.h                    NDR_record_t (8 bytes)
+ * 这样 Linux 交叉编译（无 SDK 但目标是 iOS）也能编出完整运行期逻辑的 Mach-O dylib。
  */
 #ifndef SKY_MACH_H
 #define SKY_MACH_H
@@ -18,8 +15,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* clang -target *-apple-ios 也会定义 __APPLE__，因此需同时判断真实 SDK 是否可用 */
-#if SKY_HAS_APPLE_SDK && __has_include(<mach/mach.h>)
+#if defined(__APPLE__) || defined(__MACH__)
+#  define SKY_TARGET_APPLE 1
+#else
+#  define SKY_TARGET_APPLE 0
+#endif
+
+#if SKY_TARGET_APPLE && __has_include(<mach/mach.h>)
 #  define SKY_HAS_APPLE_SDK 1
 #else
 #  define SKY_HAS_APPLE_SDK 0
@@ -42,7 +44,7 @@
 #  include <sys/sysctl.h>
 #  include <sys/mman.h>
 #else
-/* ------------------------------------------------------------------ Linux 交叉编译 ABI */
+/* ------------------------------------------------------------------ 无 SDK：手写 XNU ABI 声明 */
 typedef int32_t  kern_return_t;
 typedef uint32_t mach_port_t;
 typedef mach_port_t mach_port_name_t;
@@ -65,6 +67,9 @@ typedef int      *exception_behavior_array_t;
 typedef int      *exception_flavor_array_t;
 typedef mach_port_t *mach_port_array_t;
 typedef task_t   vm_map_t;
+typedef uintptr_t vm_address_t;
+typedef uintptr_t vm_size_t;
+typedef void    *pthread_t;
 
 #define KERN_SUCCESS                 0
 #define KERN_INVALID_ARGUMENT        4
@@ -86,6 +91,12 @@ typedef task_t   vm_map_t;
 #define MACH_SEND_TIMEOUT            0x00000040u
 #define MACH_MSG_SUCCESS             0
 
+#define VM_PROT_NONE                 0
+#define VM_PROT_READ                 1
+#define VM_PROT_WRITE                2
+#define VM_PROT_EXECUTE              4
+#define VM_PROT_COPY                 0x10
+
 #define EXC_BREAKPOINT               6
 #define EXC_MASK_BREAKPOINT          (1u << EXC_BREAKPOINT)
 #define EXCEPTION_DEFAULT            1
@@ -97,7 +108,7 @@ typedef task_t   vm_map_t;
 #define ARM_THREAD_STATE64           6
 #define ARM_DEBUG_STATE64            15
 
-/* 与 XNU __darwin_arm_thread_state64 (非 opaque) 完全一致：272 bytes = 68 uint32_t */
+/* 与 XNU __darwin_arm_thread_state64 一致：272 bytes = 68 uint32_t */
 typedef struct {
     uint64_t __x[29];
     uint64_t __fp;
@@ -108,7 +119,7 @@ typedef struct {
     uint32_t __pad;
 } arm_thread_state64_t;
 
-/* 与 XNU __darwin_arm_debug_state64 完全一致：520 bytes = 130 uint32_t */
+/* 与 XNU __darwin_arm_debug_state64 一致：520 bytes = 130 uint32_t */
 typedef struct {
     uint64_t __bvr[16];
     uint64_t __bcr[16];
@@ -132,12 +143,111 @@ typedef struct __attribute__((packed)) {
     uint8_t reserved2;
 } sky_ndr_t;
 
-extern kern_return_t mach_task_self(void);
+/* ---- Mach-O 结构（供 dyld / 符号重绑定使用） ---- */
+struct mach_header {
+    uint32_t magic;
+    int32_t  cputype;
+    int32_t  cpusubtype;
+    uint32_t filetype;
+    uint32_t ncmds;
+    uint32_t sizeofcmds;
+    uint32_t flags;
+};
+struct mach_header_64 {
+    uint32_t magic;
+    int32_t  cputype;
+    int32_t  cpusubtype;
+    uint32_t filetype;
+    uint32_t ncmds;
+    uint32_t sizeofcmds;
+    uint32_t flags;
+    uint32_t reserved;
+};
+struct load_command { uint32_t cmd; uint32_t cmdsize; };
+struct segment_command_64 {
+    uint32_t cmd;
+    uint32_t cmdsize;
+    char     segname[16];
+    uint64_t vmaddr;
+    uint64_t vmsize;
+    uint64_t fileoff;
+    uint64_t filesize;
+    int32_t  maxprot;
+    int32_t  initprot;
+    uint32_t nsects;
+    uint32_t flags;
+};
+struct section_64 {
+    char     sectname[16];
+    char     segname[16];
+    uint64_t addr;
+    uint64_t size;
+    uint32_t offset;
+    uint32_t align;
+    uint32_t reloff;
+    uint32_t nreloc;
+    uint32_t flags;
+    uint32_t reserved1;
+    uint32_t reserved2;
+    uint32_t reserved3;
+};
+struct symtab_command {
+    uint32_t cmd;
+    uint32_t cmdsize;
+    uint32_t symoff;
+    uint32_t nsyms;
+    uint32_t stroff;
+    uint32_t strsize;
+};
+struct dysymtab_command {
+    uint32_t cmd;
+    uint32_t cmdsize;
+    uint32_t ilocalsym;
+    uint32_t nlocalsym;
+    uint32_t iextdefsym;
+    uint32_t nextdefsym;
+    uint32_t iundefsym;
+    uint32_t nundefsym;
+    uint32_t tocoff;
+    uint32_t ntoc;
+    uint32_t modtaboff;
+    uint32_t nmodtab;
+    uint32_t extrefsymoff;
+    uint32_t nextrefsyms;
+    uint32_t indirectsymoff;
+    uint32_t nindirectsyms;
+    uint32_t extreloff;
+    uint32_t nextrel;
+    uint32_t locreloff;
+    uint32_t nlocrel;
+};
+struct nlist_64 {
+    uint32_t n_strx;
+    uint8_t  n_type;
+    uint8_t  n_sect;
+    uint16_t n_desc;
+    uint64_t n_value;
+};
+
+#define MH_MAGIC_64   0xfeedfacf
+#define MH_EXECUTE    2
+#define LC_SEGMENT_64 0x19
+#define LC_SYMTAB     0x02
+#define LC_DYSYMTAB   0x0b
+#define INDIRECT_SYMBOL_LOCAL 0x80000000
+#define INDIRECT_SYMBOL_ABS   0x40000000
+
+/* ---- libc 补充声明（-nostdlib 交叉编译时使用） ---- */
+struct timeval { long tv_sec; long tv_usec; };
+extern int gettimeofday(struct timeval *, void *);
+
+/* ---- Mach / dyld 函数 ---- */
+extern task_t    mach_task_self(void);
 extern kern_return_t mach_port_allocate(task_t, mach_port_right_t, mach_port_name_t *);
 extern kern_return_t mach_port_insert_right(task_t, mach_port_name_t, mach_port_t, uint32_t);
-extern kern_return_t mach_msg(void *, uint32_t, mach_msg_size_t, mach_msg_size_t,
-                              mach_port_t, uint32_t, uint32_t, mach_port_t);
-extern kern_return_t task_threads(task_t, thread_t *, mach_msg_type_number_t *);
+extern int mach_msg(void *, uint32_t, mach_msg_size_t, mach_msg_size_t,
+                    mach_port_t, uint32_t, uint32_t);
+extern kern_return_t task_threads(task_t, thread_t **, mach_msg_type_number_t *);
 extern kern_return_t thread_get_state(thread_t, thread_state_flavor_t, thread_state_t,
                                       mach_msg_type_number_t *);
 extern kern_return_t thread_set_state(thread_t, thread_state_flavor_t, thread_state_t,
@@ -152,13 +262,17 @@ extern kern_return_t task_get_exception_ports(task_t, exception_mask_t, exceptio
 extern kern_return_t thread_get_exception_ports(thread_t, exception_mask_t, exception_mask_array_t,
                                                 mach_msg_type_number_t *, exception_behavior_array_t,
                                                 exception_flavor_array_t, mach_port_array_t);
-extern kern_return_t vm_read_overwrite(vm_map_t, uintptr_t, mach_msg_size_t, uintptr_t, mach_msg_size_t *);
-extern kern_return_t vm_write(vm_map_t, uintptr_t, uintptr_t, mach_msg_size_t);
-extern kern_return_t vm_protect(vm_map_t, uintptr_t, mach_msg_size_t, boolean_t, vm_prot_t);
-extern void vm_deallocate(vm_map_t, uintptr_t, mach_msg_size_t);
-extern void *pthread_self(void);
-extern int pthread_create(void **, const void *, void *(*)(void *), void *);
-extern int pthread_detach(void *);
+extern kern_return_t vm_read_overwrite(vm_map_t, vm_address_t, mach_msg_size_t, vm_address_t,
+                                       mach_msg_size_t *);
+extern kern_return_t vm_write(vm_map_t, vm_address_t, vm_address_t, mach_msg_size_t);
+extern kern_return_t vm_protect(vm_map_t, vm_address_t, mach_msg_size_t, boolean_t, vm_prot_t);
+extern void vm_deallocate(vm_map_t, vm_address_t, vm_size_t);
+extern vm_size_t vm_page_size;
+
+extern pthread_t pthread_self(void);
+extern int pthread_equal(pthread_t, pthread_t);
+extern int pthread_create(pthread_t *, const void *, void *(*)(void *), void *);
+extern int pthread_detach(pthread_t);
 extern uint32_t _dyld_image_count(void);
 extern const struct mach_header *_dyld_get_image_header(uint32_t);
 extern const char *_dyld_get_image_name(uint32_t);
@@ -172,7 +286,7 @@ struct stat {
 };
 extern int stat(const char *, struct stat *);
 #endif
-#endif
+#endif /* SKY_HAS_APPLE_SDK */
 
 /* ------------------------------------------------------------------ 通用 Mach 消息布局 */
 typedef struct {

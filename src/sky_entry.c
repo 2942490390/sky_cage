@@ -13,9 +13,7 @@
 #  include <string.h>
 #endif
 
-#if SKY_HAS_APPLE_SDK
-#include <mach-o/dyld_images.h>
-#endif
+
 
 static SkyCfg   g_cfg;
 static SkyState g_state;
@@ -31,7 +29,7 @@ static void resolve_paths(SkyCfg *c)
 {
     char dir[480];
     dir[0] = 0;
-#if SKY_HAS_APPLE_SDK
+#if SKY_TARGET_APPLE
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const char *nm = _dyld_get_image_name(i);
@@ -75,7 +73,7 @@ int sky_cage_main(void)
     g_env.cfg = &g_cfg;
     g_env.state = &g_state;
 
-#if SKY_HAS_APPLE_SDK
+#if SKY_TARGET_APPLE
     sky_hwbrk_start(&g_env);
     sky_ui_start();
     return 1;

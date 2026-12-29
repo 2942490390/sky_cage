@@ -90,11 +90,11 @@ make verify    # 校验 Mach-O 头、Load Commands、构造入口
 构建结果（本仓库已附带，可直接取用；两个切片均已 **ad-hoc 代码签名**）：
 
 ```text
-FAT dylib: sky_cage.dylib (2 slices, 201499 bytes)
+FAT dylib: sky_cage.dylib (2 slices, 238523 bytes)
   arm64:  cputype=0x100000c subtype=0x0 install_name=@rpath/sky_cage.dylib min_ios=14.0.0
-          constructor=True sig=ad-hoc(sky_cage.dylib, 21 pages, 86016B)
+          constructor=True sig=ad-hoc(sky_cage.dylib, 26 pages, 106496B)
   arm64e: cputype=0x100000c subtype=0x2 install_name=@rpath/sky_cage.dylib min_ios=14.0.0
-          constructor=True sig=ad-hoc(sky_cage.dylib, 21 pages, 86016B)
+          constructor=True sig=ad-hoc(sky_cage.dylib, 26 pages, 106496B)
 VERIFY OK
 ```
 
@@ -180,7 +180,8 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
   - `隐藏`：收起面板（悬浮球仍在，可再次点击展开）；
 - 状态行每 0.5s 刷新 `armed / hits / applied / threads / scale`；
 - 与已验证的 iOS Sky 悬浮窗方案一致：**不新建 UIWindow**，而是定位游戏当前 `keyWindow`（Scene 前台激活 → `isKeyWindow` → `windowLevel == Normal` 回退），把圆形按钮与面板 `addSubview` 到宿主窗口，并每 0.5s `bringSubviewToFront` 保持置顶；
-- 若界面未出现，可查看同目录 `placehook_ui.txt`（记录 UI 初始化每一步状态）与 `placehook_state.txt` 中的 `ui=` 字段。
+- 若界面未出现，可查看同目录 `placehook_ui.txt`（记录 UI 初始化每一步状态）与 `placehook_state.txt` 中的 `ui=` 字段；
+- 交叉编译用 `SKY_TARGET_APPLE` 控制运行期代码、`SKY_HAS_APPLE_SDK` 只控制是否包含 SDK 头文件，两者不可混用（否则运行期实现会被整体裁掉）。
 
 > 界面通过 Objective-C 运行时直接调用 UIKit（`objc_msgSend`），无需 Apple SDK 或 Objective-C 源文件；若宿主进程未加载 UIKit，界面会自动跳过，不影响核心 Hook 功能。
 
@@ -204,7 +205,7 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
 
 `tools/sign_adhoc.py` 已按 Darwin 链接器同源算法生成 **大端 CodeDirectory + 单 Blob SuperBlob**，两种错误均已修复。若自行编译或仍遇签名报错，按以下顺序排查：
 
-1. **确认签名存在**：设备上执行 `codesign -dv --verbose=2 sky_cage.dylib`，应看到 `flags=0x20002(adhoc,linker-signed)`、`Signature size=795` 与 `CodeDirectory v=20400`。
+1. **确认签名存在**：设备上执行 `codesign -dv --verbose=2 sky_cage.dylib`，应看到 `flags=0x20002(adhoc,linker-signed)`、`Signature size=955` 与 `CodeDirectory v=20400`。
 2. **本地重新签名**：
    ```bash
    ldid -S sky_cage.dylib          # 越狱设备

@@ -7,12 +7,9 @@
  */
 #include "sky_mach.h"
 #include "sky_rebind.h"
-#if SKY_HAS_APPLE_SDK
-#  include <string.h>
-#  include <sys/mman.h>
-#endif
+#include "sky_libc.h"
 
-#if SKY_HAS_APPLE_SDK
+#if SKY_TARGET_APPLE
 
 typedef kern_return_t (*get_ports_fn)(mach_port_t, exception_mask_t, exception_mask_array_t,
                                       mach_msg_type_number_t *, exception_behavior_array_t,
