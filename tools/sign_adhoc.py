@@ -2,10 +2,15 @@
 """
 为单架构 Mach-O dylib 生成 Apple 规范的 ad-hoc 代码签名（等价于 ldid -S / codesign -s -）。
 
-不依赖 macOS / Xcode / Apple SDK，可在 Linux 交叉构建链中直接签署 iOS dylib。
-实现依据：apple-oss-distributions/xnu osfmk/kern/cs_blobs.h
+算法与 Darwin 链接器 / Go cmd/internal/codesign 完全一致：
+  - SuperBlob 仅含 1 个 CSSLOT_CODEDIRECTORY Blob；
+  - CodeDirectory 所有整数字段均为大端（big-endian）；
+  - nSpecialSlots = 0，逐 4096 字节页计算 SHA-256；
+  - 不依赖 macOS / Xcode / Apple SDK / 开发者证书。
 
-用法： python3 sign_adhoc.py <macho.dylib> [--identifier sky_cage.dylib]
+实现依据：apple-oss-distributions/xnu osfmk/kern/cs_blobs.h、golang/go cmd/internal/codesign
+
+用法： python3 sign_adhoc.py <macho.dylib> [--identifier sky_cage.dylib] [--subtype N]
 """
 import argparse
 import hashlib
@@ -18,13 +23,13 @@ LC_CODE_SIGNATURE = 0x1D
 LC_SEGMENT_64 = 0x19
 
 CSMAGIC_CODEDIRECTORY = 0xFADE0C02
-CSMAGIC_BLOBWRAPPER = 0xFADE0B01
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 CSSLOT_CODEDIRECTORY = 0
-CSSLOT_SIGNATURESLOT = 0x10000
 CS_ADHOC = 0x00000002
+CS_LINKER_SIGNED = 0x00020000
 CS_HASHTYPE_SHA256 = 2
-PAGE_SIZE = 4096
+PAGE_SIZE_BITS = 12
+PAGE_SIZE = 1 << PAGE_SIZE_BITS
 
 
 def align(n, a):
@@ -42,91 +47,72 @@ def sign_file(path: Path, identifier: str, subtype: int = None):
     if subtype is not None:
         struct.pack_into("<I", data, 8, subtype)   # 在哈希前修正 cpusubtype
 
-    _, _, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
-
-    # 解析所有 load command，寻找 __TEXT 段与已有 LC_CODE_SIGNATURE
+    _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
     cmds_end = 32 + sizeofcmds
-    text_vmsize = 0
-    text_vmaddr = 0
+    text_off = text_filesize = 0
     off = 32
     while off < cmds_end:
         cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > cmds_end:
+            raise RuntimeError("非法 load command size")
         if cmd == LC_SEGMENT_64:
             segname = bytes(data[off + 8:off + 24]).split(b"\x00", 1)[0].decode()
             if segname == "__TEXT":
-                text_vmaddr = struct.unpack_from("<Q", data, off + 24)[0]
-                text_vmsize = struct.unpack_from("<Q", data, off + 32)[0]
+                # segment_command_64: vmaddr@24, vmsize@32, fileoff@40, filesize@48
+                text_off = struct.unpack_from("<Q", data, off + 40)[0]
+                text_filesize = struct.unpack_from("<Q", data, off + 48)[0]
         elif cmd == LC_CODE_SIGNATURE:
             raise RuntimeError(f"{path}: 已经签名，请先重新编译未签名切片")
-        if cmdsize < 8:
-            raise RuntimeError("非法 load command size")
         off += cmdsize
 
-    # 在 header slack 中追加 LC_CODE_SIGNATURE（构建时已保证 __TEXT 起始 0x4000，slack 充足）
-    assert cmds_end + 16 <= 0x4000, "load command 空间不足，请调整构建参数"
+    assert cmds_end + 16 <= 0x4000, "load command 空间不足"
 
     sig_off = align(len(data), PAGE_SIZE)
-    code_limit = sig_off
-    n_code_slots = (code_limit + PAGE_SIZE - 1) // PAGE_SIZE
+    data.extend(b"\x00" * (sig_off - len(data)))
+    code_size = sig_off
+    n_code_slots = (code_size + PAGE_SIZE - 1) // PAGE_SIZE
 
-    # ---- CodeDirectory (version 0x00020400) ----
     ident = identifier.encode("utf-8") + b"\x00"
-    cd_header_size = 88
+    cd_header_size = 88                 # version 0x20400 固定头长度
     ident_off = cd_header_size
     hash_off = ident_off + len(ident)
-    n_special_slots = 5
-    cd_len = hash_off + (n_special_slots + n_code_slots) * 32
-    sb_len = (12 + 2 * 8) + cd_len + 8   # SuperBlob + 2 BlobIndex + CD + 空 CMS BlobWrapper
+    cd_len = hash_off + n_code_slots * 32
+    sb_header_size = 12 + 8             # SuperBlob(12) + 1 个 BlobIndex(8)
+    sb_len = sb_header_size + cd_len
 
     # 完整写入 LC_CODE_SIGNATURE（含 dataoff/datasize）后再计算页哈希，保证第 0 页哈希自洽
     struct.pack_into("<IIII", data, cmds_end, LC_CODE_SIGNATURE, 16, sig_off, sb_len)
     struct.pack_into("<II", data, 16, ncmds + 1, sizeofcmds + 16)
-    data.extend(b"\x00" * (sig_off - len(data)))
 
+    # ---- CodeDirectory v20400（全部大端） ----
     cd = bytearray(cd_len)
-    struct.pack_into("<IIIIIIIII", cd, 0,
-                     CSMAGIC_CODEDIRECTORY, cd_len, 0x00020400, CS_ADHOC,
-                     hash_off, ident_off, n_special_slots, n_code_slots,
-                     code_limit)
-    cd[36] = 32          # hashSize = SHA-256
-    cd[37] = CS_HASHTYPE_SHA256
-    cd[38] = 2           # platform = PLATFORM_IOS
-    cd[39] = 12          # pageSize = 2^12 = 4096
-    # spare2 @40 = 0, scatterOffset @44 = 0, teamOffset @48 = 0, spare3 @52 = 0, codeLimit64 @56 = 0
-    struct.pack_into("<QQQ", cd, 64, text_vmaddr, text_vmsize, 0)
+    struct.pack_into(">IIIIIIIII", cd, 0,
+                     CSMAGIC_CODEDIRECTORY, cd_len, 0x00020400,
+                     CS_ADHOC | CS_LINKER_SIGNED,
+                     hash_off, ident_off, 0, n_code_slots, code_size)
+    struct.pack_into(">BBBB", cd, 36, 32, CS_HASHTYPE_SHA256, 0, PAGE_SIZE_BITS)
+    struct.pack_into(">II", cd, 40, 0, 0)       # spare2, scatterOffset
+    struct.pack_into(">II", cd, 48, 0, 0)       # teamOffset, spare3
+    struct.pack_into(">Q", cd, 56, 0)                    # codeLimit64
+    struct.pack_into(">QQQ", cd, 64, text_off, text_filesize, 0)  # execSegBase/Limit/Flags
     cd[ident_off:hash_off] = ident
 
-    # 5 个特殊槽（requirements/entitlements/resource dir/app specific/reserved）留空 = 全 0
-    # 普通槽：逐 4096 字节页计算 SHA-256（不足一页用 0 补齐）
     for slot in range(n_code_slots):
-        start = slot * PAGE_SIZE
-        page = bytes(data[start:start + PAGE_SIZE])
+        page = bytes(data[slot * PAGE_SIZE:(slot + 1) * PAGE_SIZE])
         if len(page) < PAGE_SIZE:
             page += b"\x00" * (PAGE_SIZE - len(page))
-        pos = hash_off + (n_special_slots + slot) * 32
+        pos = hash_off + slot * 32
         cd[pos:pos + 32] = sha256(page)
 
-    # ---- BlobWrapper (ad-hoc CMS = 空) ----
-    wrapper = struct.pack(">II", CSMAGIC_BLOBWRAPPER, 8)
-
-    # ---- SuperBlob ----
-    sb_header_size = 12 + 2 * 8
-    cd_off = sb_header_size
-    wrapper_off = cd_off + cd_len
-    sb_len = wrapper_off + len(wrapper)
+    # ---- SuperBlob（仅 1 个 CodeDirectory Blob，大端） ----
     sb = bytearray(sb_len)
-    struct.pack_into(">III", sb, 0, CSMAGIC_EMBEDDED_SIGNATURE, sb_len, 2)
-    struct.pack_into(">II", sb, 12, CSSLOT_CODEDIRECTORY, cd_off)
-    struct.pack_into(">II", sb, 20, CSSLOT_SIGNATURESLOT, wrapper_off)
-    sb[cd_off:cd_off + cd_len] = cd
-    sb[wrapper_off:wrapper_off + len(wrapper)] = wrapper
+    struct.pack_into(">III", sb, 0, CSMAGIC_EMBEDDED_SIGNATURE, sb_len, 1)
+    struct.pack_into(">II", sb, 12, CSSLOT_CODEDIRECTORY, sb_header_size)
+    sb[sb_header_size:] = cd
 
-    # 写入 LC_CODE_SIGNATURE.dataoff / datasize
-    struct.pack_into("<II", data, cmds_end + 8, sig_off, sb_len)
     data.extend(sb)
-
     path.write_bytes(bytes(data))
-    print(f"signed (ad-hoc): {path.name} identifier={identifier} codeLimit={code_limit} "
+    print(f"signed (ad-hoc): {path.name} identifier={identifier} codeLimit={code_size} "
           f"codeSlots={n_code_slots} signature={sb_len}B total={len(data)}B")
 
 

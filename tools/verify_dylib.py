@@ -86,23 +86,25 @@ def check_slice(data, label, errors):
         errors.append(f"{label}: missing LC_CODE_SIGNATURE (iOS 会因未签名拒绝加载)")
     else:
         blob = data[cs_dataoff:cs_dataoff + cs_datasize]
-        if len(blob) < 28 or struct.unpack_from(">I", blob, 0)[0] != CSMAGIC_EMBEDDED_SIGNATURE:
+        if len(blob) < 20 or struct.unpack_from(">I", blob, 0)[0] != CSMAGIC_EMBEDDED_SIGNATURE:
             errors.append(f"{label}: invalid embedded signature SuperBlob")
         else:
+            sb_count = struct.unpack_from(">I", blob, 8)[0]
             cd_off = struct.unpack_from(">II", blob, 12)[1]
             cd = blob[cd_off:]
             (cdmagic, cdlen, version, flags, hashoff, identoff,
-             nspecial, ncode, codelimit) = struct.unpack_from("<IIIIIIIII", cd, 0)
+             nspecial, ncode, codelimit) = struct.unpack_from(">IIIIIIIII", cd, 0)
             if cdmagic != CSMAGIC_CODEDIRECTORY or not (flags & CS_ADHOC):
                 errors.append(f"{label}: CodeDirectory invalid or not ad-hoc signed")
+            elif sb_count != 1 or nspecial != 0:
+                errors.append(f"{label}: unexpected ad-hoc blob count/special slots")
             elif cd[37] != 2 or cd[39] != 12:
                 errors.append(f"{label}: unexpected hashType/pageSize")
             else:
                 bad = 0
                 for s in range(ncode):
                     page = bytes(data[s * 4096:(s + 1) * 4096]).ljust(4096, b"\x00")
-                    if hashlib.sha256(page).digest() != cd[hashoff + (nspecial + s) * 32:
-                                                           hashoff + (nspecial + s + 1) * 32]:
+                    if hashlib.sha256(page).digest() != cd[hashoff + s * 32:hashoff + (s + 1) * 32]:
                         bad += 1
                 if bad:
                     errors.append(f"{label}: {bad}/{ncode} CodeDirectory page hashes invalid")

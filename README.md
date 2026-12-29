@@ -97,7 +97,7 @@ FAT dylib: sky_cage.dylib (2 slices, 168779 bytes)
 VERIFY OK
 ```
 
-`tools/sign_adhoc.py` 依据 XNU `osfmk/kern/cs_blobs.h` 生成 `LC_CODE_SIGNATURE` + `CS_CodeDirectory`（SHA-256 逐页哈希 + 空 CMS BlobWrapper），等价于设备上的 `ldid -S` / `codesign -s -`，无需 Apple SDK 或开发者证书。
+`tools/sign_adhoc.py` 依据 XNU `osfmk/kern/cs_blobs.h` 与 Darwin 链接器同源算法（Go `cmd/internal/codesign`）生成 `LC_CODE_SIGNATURE` + 大端 `CS_CodeDirectory`（`flags=0x20002(adhoc|linkerSigned)`、SHA-256 逐页哈希、单 Blob SuperBlob），等价于设备上的 `ldid -S` / `codesign -s -`，无需 Apple SDK 或开发者证书。
 
 ### 3.2 方式 B：Theos 真机编译（推荐用于实际越狱设备）
 
@@ -174,11 +174,18 @@ dylib 加载后在自身所在目录查找 `placehook.cfg`（找不到时回退 
 
 ---
 
-### 5.1 排错：OSStatus -67048 / 代码签名错误
+### 5.1 排错：OSStatus -67048 / -67045 / 代码签名错误
 
-`-67048` 属于 Apple Code Signing Services 错误域（`errSecCSInternalError`），常见于 dyld/AMFI 加载 **未签名或签名结构不合法** 的 dylib 时。本仓库 v1.3.54-ios 构建产物已内置 ad-hoc 签名，正常可直接 `dlopen`；若自行编译或仍遇签名报错，按以下顺序排查：
+这两个错误码均属于 Apple Code Signing Services 错误域：
 
-1. **确认签名存在**：设备上执行 `codesign -dv --verbose=2 sky_cage.dylib`，应看到 `flags=0x2(adhoc)`、`Signature size=843` 与 `CodeDirectory v=20400`。
+| 错误码 | 常量 | 含义 |
+|---|---|---|
+| `-67048` | `errSecCSInternalError` | 无 `LC_CODE_SIGNATURE` 或签名结构不完整 |
+| `-67045` | `errSecCSSignatureInvalid` | 签名格式无效（如 CodeDirectory 字节序错误、Blob 结构不受支持） |
+
+`tools/sign_adhoc.py` 已按 Darwin 链接器同源算法生成 **大端 CodeDirectory + 单 Blob SuperBlob**，两种错误均已修复。若自行编译或仍遇签名报错，按以下顺序排查：
+
+1. **确认签名存在**：设备上执行 `codesign -dv --verbose=2 sky_cage.dylib`，应看到 `flags=0x20002(adhoc,linker-signed)`、`Signature size=667` 与 `CodeDirectory v=20400`。
 2. **本地重新签名**：
    ```bash
    ldid -S sky_cage.dylib          # 越狱设备
