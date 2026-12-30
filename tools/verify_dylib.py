@@ -25,11 +25,76 @@ FORBIDDEN_UNDEFS = {
     "_stat",             # 手写 Darwin struct stat 尺寸错误，会写越界破坏栈
     "_vm_page_size",
     "_pthread_equal",
+    "_dispatch_get_main_queue",   # iOS 未导出此函数（宏 -> &_dispatch_main_q）
 }
 # 运行期必须具备的导入符号
 REQUIRED_UNDEFS = {
     "_mach_task_self_", "_objc_msgSend", "_pthread_threadid_np", "_access",
-    "_task_set_exception_ports", "_thread_info",
+    "_task_set_exception_ports", "_thread_info", "__dispatch_main_q",
+}
+
+
+ALLOWED_UNDEFS = {
+    '___sincosf_stret',
+    '___stack_chk_fail',
+    '___stack_chk_guard',
+    '__dispatch_main_q',
+    '__dyld_get_image_header',
+    '__dyld_get_image_name',
+    '__dyld_get_image_vmaddr_slide',
+    '__dyld_image_count',
+    '_access',
+    '_atof',
+    '_atoi',
+    '_bzero',
+    '_class_addMethod',
+    '_dispatch_async_f',
+    '_fclose',
+    '_fflush',
+    '_fgets',
+    '_fopen',
+    '_fprintf',
+    '_fread',
+    '_gettimeofday',
+    '_mach_msg',
+    '_mach_port_allocate',
+    '_mach_port_deallocate',
+    '_mach_port_destroy',
+    '_mach_port_insert_right',
+    '_mach_task_self_',
+    '_memcpy',
+    '_objc_allocateClassPair',
+    '_objc_getClass',
+    '_objc_msgSend',
+    '_objc_registerClassPair',
+    '_pthread_create',
+    '_pthread_detach',
+    '_pthread_mach_thread_np',
+    '_pthread_self',
+    '_pthread_threadid_np',
+    '_sel_registerName',
+    '_snprintf',
+    '_strchr',
+    '_strcmp',
+    '_strcpy',
+    '_strlen',
+    '_strrchr',
+    '_strstr',
+    '_strtoul',
+    '_task_set_exception_ports',
+    '_task_threads',
+    '_thread_get_state',
+    '_thread_info',
+    '_thread_resume',
+    '_thread_set_state',
+    '_thread_suspend',
+    '_usleep',
+    '_vm_deallocate',
+    '_vm_protect',
+    '_vm_read_overwrite',
+    '_vm_write',
+    '_vsnprintf',
+    'dyld_stub_binder',
 }
 
 
@@ -125,6 +190,9 @@ def check_slice(data, label, errors):
     missing = sorted(REQUIRED_UNDEFS - undefs)
     if missing:
         errors.append(f"{label}: missing required imported symbols: {missing}")
+    unknown = sorted(undefs - ALLOWED_UNDEFS)
+    if unknown:
+        errors.append(f"{label}: unverified imported symbols not in iOS SDK whitelist: {unknown}")
     print(f"  {label}: install_name={id_name} min_ios={minos} constructor={has_init} sig={signing} imports={len(undefs)}")
 
 

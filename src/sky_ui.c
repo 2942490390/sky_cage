@@ -39,8 +39,15 @@ extern void      objc_msgSend(void);
 extern Class     objc_allocateClassPair(Class, const char *, unsigned long);
 extern int       class_addMethod(Class, SEL, IMP, const char *);
 extern void      objc_registerClassPair(Class);
-extern void     *dispatch_get_main_queue(void);
+/*
+ * 关键：dispatch_get_main_queue() 在 iOS 上不是导出函数，而是宏：
+ *   #define dispatch_get_main_queue() (&_dispatch_main_q)
+ * 若按函数导入 _dispatch_get_main_queue，dyld 会报 Symbol not found 直接崩溃。
+ * 正确做法是直接引用 libdispatch 导出的数据符号 _dispatch_main_q（Mach-O: __dispatch_main_q）。
+ */
+extern char      _dispatch_main_q;
 extern void      dispatch_async_f(void *, void *, void (*)(void *));
+static inline void *main_queue(void) { return (void *)&_dispatch_main_q; }
 
 typedef struct { double x, y; } CGPoint;
 typedef struct { double width, height; } CGSize;
@@ -339,7 +346,7 @@ static int ui_classes_ready(void)
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (!objc_getClass(names[i])) return 0;
     }
-    return dispatch_get_main_queue() != NULL;
+    return main_queue() != NULL;
 }
 
 static void build_ui(void *unused)
@@ -521,7 +528,7 @@ static void *status_thread(void *arg)
         usleep(500000);
         if (g_ui_stopping) break;
         if (!g_ui_ready) continue;
-        dispatch_async_f(dispatch_get_main_queue(), NULL, keep_in_front);
+        dispatch_async_f(main_queue(), NULL, keep_in_front);
     }
     return NULL;
 }
@@ -533,7 +540,7 @@ static void *ui_init_thread(void *arg)
         if (g_ui_ready || g_ui_stopping) break;
         if (ui_classes_ready()) {
             ui_diag("UIKit ready -> main queue");
-            dispatch_async_f(dispatch_get_main_queue(), NULL, build_ui);
+            dispatch_async_f(main_queue(), NULL, build_ui);
             /* 等待 build_ui 在主线程完成 */
             for (int i = 0; i < 20 && !g_ui_ready && !g_ui_stopping; i++) usleep(100000);
             if (g_ui_ready) break;

@@ -218,7 +218,7 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
 
 ### 5.2 排错：注入后打开进程立即崩溃（v1.3.55 已修复）
 
-如果注入后 App 启动即闪退（而非仅界面不显示），根因在运行期代码与 ABI 声明，而不是签名。此版本逐项修复了以下 7 处致命问题：
+如果注入后 App 启动即闪退（而非仅界面不显示），根因在运行期代码与 ABI 声明，而不是签名。此版本逐项修复了以下 8 处致命问题（其中第 8 项是 12 月 30 日二次排查发现的最终崩溃点）：
 
 | # | 位置 | 问题 | 后果 | 修复 |
 |---|---|---|---|---|
@@ -229,6 +229,7 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
 | 5 | `sky_mach.h` / `sky_hwbrk.c` | Mach 常量错误（`MAKE_SEND=0x11` 应为 20、`MOVE_SEND_ONCE=0x15` 应为 18）、`mach_msg_header_t` 缺 `msgh_voucher_port`（20 vs 24 字节）、MIG 请求端口描述符偏移错位（name 在 0x1C/0x28 而非 0x20/0x2C） | 异常端口权利传递失败、接收缓冲区尺寸错误、`thread_get_state` 用错端口 → 一旦装断点即崩/挂死 | 按 XNU `message.h` / MIG 生成结构逐字段修正，请求 88B、回复 36B |
 | 6 | `sky_hwbrk.c` | 构造即注册 `EXC_MASK_BREAKPOINT`；`task_threads` 返回的线程端口从未释放；用 `pthread_equal(pthread_self, (pthread_t)port)` 跳自身无效 | 端口 table 泄漏；看门狗可能 suspend 自己导致挂死；默认无站点也接管异常 | 仅在 `site_addr != 0` 时懒注册异常端口（默认零侵入）；用 `pthread_threadid_np` + `thread_info` 精确跳过自身/异常/看门狗线程；逐个 `mach_port_deallocate` |
 | 7 | `sky_ui.c` | UISlider `setValue/setMinimumValue/setMaximumValue` 是 `float`，却按 `CGFloat(double)` 调用；`value` 按 double 读回 | 参数/返回值错位（值恒为 0 或 NaN），UI 数值异常 | 新增 `vmsg_f/fmsg0` 按 `float` 调用与读回 |
+| 8 | `sky_ui.c` | **`dispatch_get_main_queue()` 被当作导出函数导入**（实际是宏 `(&_dispatch_main_q)`，iOS 根本没有 `_dispatch_get_main_queue` 符号） | 加载器 `RTLD_NOW` 时 dlopen 阶段直接 Symbol not found；懒绑定时首次调用（引导线程启动 250ms 后调 `ui_classes_ready`）立即崩溃 —— 表现为"打开就闪退" | 改为引用 libdispatch 导出的数据符号 `_dispatch_main_q`（Mach-O `__dispatch_main_q`）取地址作为主队列 |
 
 另外两项稳定性改造：
 
@@ -238,10 +239,11 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
 验证方式（仓库 `tools/verify_dylib.py` 已内置）：
 
 ```text
-每个切片检查导入符号：
-  - 禁止出现 _mach_task_self / _stat / _vm_page_size / _pthread_equal
+每个切片检查导入符号（全部 60 个符号已对照 iPhoneOS 14.5 与 18.6 SDK 的 .tbd 全量核对存在）：
+  - 禁止出现 _mach_task_self / _stat / _vm_page_size / _pthread_equal / _dispatch_get_main_queue
   - 必须包含 _mach_task_self_ / _objc_msgSend / _pthread_threadid_np / _access /
-    _task_set_exception_ports / _thread_info
+    _task_set_exception_ports / _thread_info / __dispatch_main_q
+  - 导入符号白名单 ALLOWED_UNDEFS：出现任何新增未验证符号直接 VERIFY FAILED
 反汇编确认 objc_msgSend 调用于 __la_symbol_ptr 处单次装载后直接 br（无二次解引用）。
 ```
 
@@ -265,6 +267,7 @@ $ make verify
 VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/签名页哈希均符合预期
   arm64:  ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=60
   arm64e: ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=60
+  # 60 个导入符号已对照 iPhoneOS 14.5 / 18.6 SDK tbd 全量核对，全部真实存在
 ```
 
 受当前沙箱为 Linux 环境所限，**真机 ARM64 硬件断点异常闭环无法在宿主机执行**；核心矩阵/配置/命中处理逻辑已由 46 项单元测试覆盖，Mach-O 产物结构与 XNU ABI 已按 Apple 开源 XNU 源码逐项核对。真机首次使用建议按「高频已知函数装断点只计数 → 打印寄存器 → 只读矩阵 → 施加微小变换」顺序验证（与 DeepSeek 方案中的分阶段验证一致）。
