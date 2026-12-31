@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include "sky_mach.h"
 
-#define SKY_VER          "1.3.55-ios"
+#define SKY_VER          "1.3.56-ios"
 #define SKY_FRESH_TOL    0.05f
 #define SKY_BIND_MAX     32
 #define SKY_MAXLD        4096
@@ -121,6 +121,11 @@ typedef struct {
     volatile uint64_t act_fails;
     volatile uint64_t armed_threads;
     volatile uint64_t arm_fails;
+    volatile int      exc_ready;      /* Mach 异常端口是否就绪 */
+    volatile int      cand_n;         /* 自动探测扫描到的候选站点数 */
+    volatile int      probe_on;       /* 探测层是否运行 */
+    volatile int      probe_locked;   /* 是否已锁定站点 */
+    volatile int      probe_timeout;  /* 探测超时已放弃 */
     volatile uint64_t exc_received;
     volatile uint64_t exc_stepover;
     volatile uint64_t exc_unhandled;

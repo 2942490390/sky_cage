@@ -155,8 +155,9 @@ typedef struct {
     uint64_t site;         /* 运行期绝对地址 */
     volatile uint64_t hits;
     int      have_prop;
-    int      prop_prio;    /* 2=名字含 Cage，1=含 Puzzle，0=其它 Prop_* */
+    int      prop_prio;    /* 0..3 见 obj_name_prio（3=PuzzleCage，2=Cage，1=Puzzle，0=其它 Prop_*） */
     int      hot;          /* 命中过频，放弃该候选（保护性能） */
+    int      samples;      /* 已做过的重采样次数 */
     uint64_t b_vt_rva;
     uint64_t q_vt_rva;
     uint32_t q_off;
@@ -191,6 +192,10 @@ static volatile int  g_probe_cycles = 0;
 static volatile uint64_t g_probe_t0 = 0;
 static volatile uint64_t g_probe_win_t0 = 0;
 static int           g_slot_cand[SKY_PROBE_SLOTS];
+static volatile int  g_probe_timeout = 0;   /* 探测超时后不再自动重试 */
+static int           g_probe_tries = 0;
+static uint64_t      g_probe_last_try = 0;
+static char          g_diag[128] = "init";
 
 static void write_state(SkyHookEnv *env);
 
@@ -418,10 +423,17 @@ static int image_text_range(uint64_t base, uint64_t *addr_out, uint64_t *size_ou
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
             if (strcmp(sg->segname, "__TEXT") == 0) {
+                /*
+                 * 关键（v1.3.56 修复）：section.addr 是链接期未加 slide 的 vmaddr。
+                 * Sky-iOS-Gold 被 LiveContainer 以 MH_DYLIB dlopen 到随机地址时，
+                 * 必须用 base - __TEXT.vmaddr 求 slide，再换算运行期绝对地址；
+                 * 旧代码直接拿 0x100004000 去扫，读到的是宿主自身镜像，永远找不到候选。
+                 */
+                uint64_t slide = base - sg->vmaddr;
                 const struct section_64 *sec = (const struct section_64 *)(sg + 1);
                 for (uint32_t k = 0; k < sg->nsects; k++, sec++) {
                     if (strcmp(sec->sectname, "__text") == 0) {
-                        *addr_out = (uint64_t)sec->addr;
+                        *addr_out = (uint64_t)sec->addr + slide;
                         *size_out = sec->size;
                         return *size_out >= 16;
                     }
@@ -535,45 +547,86 @@ static int name_char_ok(char c)
            (c >= '0' && c <= '9') || c == '_';
 }
 
-/* 在内存缓冲中查找 "Prop_..." 内联名称（NUL 结尾） */
-static int find_prop_name(const char *buf, size_t len, uint32_t *off_out, char *name, size_t nsz)
+/* 在长度 n 的标识符里做大小写不敏感的 contains */
+static int token_contains_ci(const char *s, size_t n, const char *needle)
 {
-    if (len < 10) return 0;
-    for (size_t i = 0; i + 8 < len; i++) {
-        if (buf[i] != 'P' || buf[i + 1] != 'r' || buf[i + 2] != 'o' ||
-            buf[i + 3] != 'p' || buf[i + 4] != '_') continue;
-        size_t j = i + 5;
-        size_t lim = i + 63;
-        if (lim >= len) lim = len - 1;
-        while (j < lim && buf[j] && name_char_ok(buf[j])) j++;
-        if (j - i >= 8 && buf[j] == 0) {
-            size_t n = j - i;
-            if (n >= nsz) n = nsz - 1;
-            memcpy(name, buf + i, n);
-            name[n] = 0;
-            if (off_out) *off_out = (uint32_t)i;
-            return 1;
+    size_t nl = strlen(needle);
+    if (!needle || !nl || n < nl) return 0;
+    for (size_t i = 0; i + nl <= n; i++) {
+        size_t k = 0;
+        while (k < nl) {
+            char a = s[i + k], b = needle[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            k++;
         }
+        if (k == nl) return 1;
     }
     return 0;
 }
 
-static int str_contains_ci(const char *s, const char *needle)
+/*
+ * 在对象内存里找内联对象名（NUL 结尾的标识符 token）：
+ *   1) "Prop_*"（PC 版命名）；
+ *   2) 任意包含 Cage / Puzzle 的 token（iOS 版可能是 PlaceCage / PuzzleCage 等）。
+ * 返回 1 表示找到，name/off_out 有效；优先级 Cage > Puzzle > 其他 Prop_*。
+ */
+static int find_obj_name(const char *buf, size_t len, uint32_t *off_out, char *name, size_t nsz)
 {
-    if (!s || !needle || !*needle) return 0;
-    size_t nl = strlen(needle);
-    for (const char *p = s; *p; p++) {
-        size_t i = 0;
-        while (i < nl) {
-            char a = p[i], b = needle[i];
-            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
-            if (a != b) break;
-            i++;
+    int best_off = -1, best_prio = -1;
+    char best[64];
+    memset(best, 0, sizeof(best));
+    for (size_t i = 0; i + 4 < len; i++) {
+        if (i > 0 && name_char_ok(buf[i - 1])) continue;   /* 必须落在 token 起始处 */
+        if (!name_char_ok(buf[i])) continue;
+        size_t j = i;
+        while (j < len && (j - i) < 48 && name_char_ok(buf[j])) j++;
+        size_t n = j - i;
+        if (n < 4 || j >= len || buf[j] != 0) continue;
+        int is_prop = (n >= 5 && memcmp(buf + i, "Prop_", 5) == 0);
+        int is_cage = token_contains_ci(buf + i, n, "Cage");
+        int is_puzzle = token_contains_ci(buf + i, n, "Puzzle");
+        if (!is_prop && !is_cage && !is_puzzle) continue;
+        int prio = is_cage ? 2 : (is_puzzle ? 1 : 0);
+        if (prio > best_prio) {
+            size_t cp = n < nsz - 1 ? n : nsz - 1;
+            memcpy(best, buf + i, cp);
+            best[cp] = 0;
+            best_off = (int)i;
+            best_prio = prio;
+            if (prio == 2) break;      /* 已是最优，直接返回 */
         }
-        if (i == nl) return 1;
-        if (p[i] == 0) break;
     }
+    if (best_off < 0) return 0;
+    size_t bl = strlen(best);
+    if (bl >= nsz) bl = nsz - 1;
+    memcpy(name, best, bl);
+    name[bl] = 0;
+    if (off_out) *off_out = (uint32_t)best_off;
+    return 1;
+}
+
+/*
+ * 对象名优先级：
+ *   3 = PuzzleCage（真正的可放置笼子）
+ *   2 = 其它 Cage（PlaceCage 等），排除 Door / Collision / Ui*
+ *   1 = Puzzle 但不含 Cage
+ *   0 = 其它 Prop_*
+ */
+static int obj_name_prio(const char *nm)
+{
+    if (!nm || !*nm) return 0;
+    size_t n = strlen(nm);
+    int cage = token_contains_ci(nm, n, "Cage");
+    int puzzle = token_contains_ci(nm, n, "Puzzle");
+    int exclude = token_contains_ci(nm, n, "Door") ||
+                  token_contains_ci(nm, n, "Collision") ||
+                  (nm[0] == 'U' && nm[1] == 'i');
+    if (cage && puzzle && !exclude) return 3;
+    if (cage && !exclude) return 2;
+    if (cage) return 1;
+    if (puzzle) return 1;
     return 0;
 }
 
@@ -586,8 +639,15 @@ static void probe_handle_hit(int slot, const SkyRegs *regs)
     SkyProbeCand *c = &g_cand[ci];
     c->hits++;
     if (c->hits > 1500) { c->hot = 1; return; }
-    if (c->hits > 6) return;
-    if (c->have_prop && (c->prop_prio >= 2 || c->hits > 3)) return;
+    if (c->have_prop && c->prop_prio >= 2) return;
+    /*
+     * 高频 setter 每次命中都做内存采样会拖慢游戏：
+     * 前 24 次逐次采样，之后每 32 次采样一次，最多 800 次；
+     * 之前只采样 6 次，若前 6 个对象不是笼子就永远错过。
+     */
+    if (c->hits > 24 && (c->hits & 31u) != 0) return;
+    if (c->samples >= 800) return;
+    c->samples++;
 
     SkyHookEnv *env = g_env;
     if (!env || !env->image_base) return;
@@ -612,7 +672,7 @@ static void probe_handle_hit(int slot, const SkyRegs *regs)
         if (!ios_mem_read((uintptr_t)B, buf, blen)) return;
     }
     uint32_t noff = 0;
-    if (find_prop_name(buf, blen, &noff, c->name, sizeof(c->name))) {
+    if (find_obj_name(buf, blen, &noff, c->name, sizeof(c->name))) {
         c->q_off = 0;
         c->q_vt_rva = 0;
         c->name_off = noff;
@@ -629,7 +689,7 @@ static void probe_handle_hit(int slot, const SkyRegs *regs)
             char qbuf[768];
             if (!ios_mem_read((uintptr_t)Q, qbuf, sizeof(qbuf))) continue;
             uint32_t qnoff = 0;
-            if (find_prop_name(qbuf, sizeof(qbuf), &qnoff, c->name, sizeof(c->name))) {
+            if (find_obj_name(qbuf, sizeof(qbuf), &qnoff, c->name, sizeof(c->name))) {
                 c->q_off = (uint32_t)uoff;
                 c->q_vt_rva = qvt - base;
                 c->name_off = qnoff;
@@ -638,11 +698,7 @@ static void probe_handle_hit(int slot, const SkyRegs *regs)
             }
         }
     }
-    if (c->have_prop) {
-        if (str_contains_ci(c->name, "Cage")) c->prop_prio = 2;
-        else if (str_contains_ci(c->name, "Puzzle")) c->prop_prio = 1;
-        else c->prop_prio = 0;
-    }
+    if (c->have_prop) c->prop_prio = obj_name_prio(c->name);
 }
 
 static void probe_set_group(int base)
@@ -675,18 +731,34 @@ static int probe_init(SkyHookEnv *env)
     for (int i = 0; i < SKY_HW_SLOTS; i++) __atomic_store_n(&g_slot_site[i], 0, __ATOMIC_RELEASE);
     for (int s = 0; s < SKY_PROBE_SLOTS; s++) g_slot_cand[s] = -1;
     uint64_t ta = 0, ts = 0;
-    if (!image_text_range(env->image_base, &ta, &ts)) return 0;
+    if (!image_text_range(env->image_base, &ta, &ts)) {
+        snprintf(g_diag, sizeof(g_diag), "probe: no __text (base=%llX)",
+                 (unsigned long long)env->image_base);
+        return 0;
+    }
     probe_scan_sites(env, ta, ts);
-    if (g_cand_n <= 0) return 0;
+    env->state->cand_n = g_cand_n;
+    if (g_cand_n <= 0) {
+        snprintf(g_diag, sizeof(g_diag), "probe: 0 candidates (text=%llX size=%llX)",
+                 (unsigned long long)ta, (unsigned long long)ts);
+        return 0;
+    }
     g_probe_group = 0;
     g_probe_cycles = 0;
+    g_probe_timeout = 0;
+    g_probe_tries = 0;
     probe_set_group(0);
     g_probe_t0 = now_ms();
     g_probe_win_t0 = g_probe_t0;
     __sync_synchronize();
     g_probe_on = 1;
+    env->state->probe_on = 1;
     probe_arm_current(env, 1);
     env->state->armed = 1;
+    snprintf(g_diag, sizeof(g_diag), "probe on: cand=%d rva0=%06llX thr=%llu fail=%llu",
+             g_cand_n, (unsigned long long)g_cand[0].rva,
+             (unsigned long long)env->state->armed_threads,
+             (unsigned long long)env->state->arm_fails);
     return 1;
 }
 
@@ -701,7 +773,10 @@ static void probe_abort(SkyHookEnv *env)
     uint64_t zero[SKY_HW_SLOTS];
     memset(zero, 0, sizeof(zero));
     apply_slots_all(env, zero, 1);
-    if (env->state) env->state->armed = 0;
+    if (env->state) {
+        env->state->armed = 0;
+        env->state->probe_on = 0;
+    }
     usleep(12000);
     g_probe_transition = 0;
 }
@@ -733,12 +808,19 @@ static void probe_lock(SkyHookEnv *env, int idx)
     g_probe_transition = 1;
 
     if (c->b_vt_rva) cfg->cage_b_vt_rva = c->b_vt_rva;
-    if (c->q_vt_rva) cfg->cage_q_vt_rva = c->q_vt_rva;
-    if (c->q_off) cfg->q_off = c->q_off;
+    if (c->q_vt_rva) {
+        cfg->cage_q_vt_rva = c->q_vt_rva;
+        if (c->q_off) cfg->q_off = c->q_off;
+    } else {
+        /* 名字直接内联在 B 中（无 Q 子对象）：关闭 Q vtable 白名单，避免沿用 PC 版旧默认值 */
+        cfg->cage_q_vt_rva = 0;
+    }
     if (c->name_off) cfg->q_name_off = c->name_off;
     cfg->site_rva = c->rva;
 
     g_probe_locked = 1;
+    env->state->probe_on = 0;
+    env->state->probe_locked = 1;
     env->site_addr = c->site;
     int slot = cfg->brk_slot;
     if (slot < 0 || slot >= SKY_HW_SLOTS) slot = 0;
@@ -752,27 +834,35 @@ static void probe_lock(SkyHookEnv *env, int idx)
     env->state->armed = 1;
     usleep(12000);
     g_probe_transition = 0;
+    snprintf(g_diag, sizeof(g_diag), "locked: rva=%06llX name='%s' hits=%llu",
+             (unsigned long long)c->rva, c->name, (unsigned long long)c->hits);
     write_state(env);
 }
 
 static void probe_tick(SkyHookEnv *env)
 {
     if (!g_probe_on) return;
+    /*
+     * 锁定门槛按轮次降低：
+     *   第 0 轮只接受 prio>=2（Cage 类，最佳为 PuzzleCage）；
+     *   第 1 轮起接受 prio>=1（Puzzle 类）；
+     *   第 2 轮起接受任意 Prop_*（prio 0）。
+     * 避免某候选恰好采到无关 Prop_* 就立刻误锁。
+     */
+    int need = (g_probe_cycles >= 2) ? 0 : (g_probe_cycles >= 1 ? 1 : 2);
     int best = -1, prio = -1;
     for (int i = 0; i < g_cand_n; i++) {
-        if (g_cand[i].have_prop && g_cand[i].prop_prio > prio) {
+        if (g_cand[i].have_prop && g_cand[i].prop_prio >= need &&
+            g_cand[i].prop_prio > prio) {
             prio = g_cand[i].prop_prio;
             best = i;
         }
     }
-    /* 没抓到带 Cage/Puzzle 的名字时，完整轮询一轮后接受任意 Prop_* 命中 */
-    if (best < 0 && g_probe_cycles >= 1) {
-        for (int i = 0; i < g_cand_n; i++) {
-            if (g_cand[i].have_prop) { best = i; break; }
-        }
-    }
     if (best >= 0) { probe_lock(env, best); return; }
     if (now_ms() - g_probe_t0 > SKY_PROBE_TIMEOUT_MS) {
+        g_probe_timeout = 1;
+        if (env->state) env->state->probe_timeout = 1;
+        snprintf(g_diag, sizeof(g_diag), "probe timeout: no cage hit in %d candidates", g_cand_n);
         probe_abort(env);
         return;
     }
@@ -914,6 +1004,7 @@ static int ensure_exc_port(void)
     }
     g_exc_port = port;
     g_exc_ready = 1;
+    if (g_env && g_env->state) g_env->state->exc_ready = 1;
     if (pthread_create(&g_exc_thread, NULL, exc_server_thread, NULL) != 0) {
         task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT, MACH_PORT_NULL,
                                  EXCEPTION_DEFAULT, THREAD_STATE_NONE);
@@ -1078,9 +1169,10 @@ static void write_state(SkyHookEnv *env)
             (int)g_exc_ready, (unsigned long long)c->cage_b_vt_rva,
             (unsigned long long)c->cage_q_vt_rva,
             (unsigned long long)c->q_off, (unsigned long long)c->q_name_off);
-    fprintf(fp, "auto=on:%d locked:%d group:%d cycles:%d cands:%d\n",
+    fprintf(fp, "auto=on:%d locked:%d group:%d cycles:%d cands:%d timeout:%d\n",
             (int)g_probe_on, (int)g_probe_locked, (int)g_probe_group,
-            (int)g_probe_cycles, (int)g_cand_n);
+            (int)g_probe_cycles, (int)g_cand_n, (int)g_probe_timeout);
+    fprintf(fp, "diag='%s'\n", g_diag);
     int printed = 0;
     for (int i = 0; i < g_cand_n && i < SKY_PROBE_MAX; i++) {
         const SkyProbeCand *pc = &g_cand[i];
@@ -1141,6 +1233,36 @@ static void *watchdog_thread(void *arg)
             }
         }
 
+        /*
+         * v1.3.56：启动期可能早于游戏镜像加载，或瞬时注册失败；
+         * 只要还没进入探测/锁定，就定期重试“解析镜像 → 扫描候选 → 武装探测”。
+         * 修复前只在启动那一刻尝试一次，失败后永远 armed=0。
+         */
+        if (!g_probe_on && !g_probe_locked && !g_probe_timeout &&
+            env->cfg->auto_site && !env->site_addr) {
+            uint64_t now = now_ms();
+            uint64_t interval = (g_probe_tries < 6) ? 1000ULL : 10000ULL;
+            if (now - g_probe_last_try >= interval) {
+                g_probe_last_try = now;
+                g_probe_tries++;
+                if (!g_exc_ready) ensure_exc_port();
+                if (g_exc_ready) {
+                    uint64_t ib = 0;
+                    uint64_t ns = sky_resolve_site(env->cfg, &ib);
+                    if (ib) env->image_base = ib;
+                    if (!env->image_base) {
+                        snprintf(g_diag, sizeof(g_diag), "waiting game image (try %d)", g_probe_tries);
+                    } else if (ns && site_looks_valid(ns)) {
+                        apply_single_site(env, ns);
+                    } else {
+                        probe_init(env);
+                    }
+                } else {
+                    snprintf(g_diag, sizeof(g_diag), "exc port not ready (try %d)", g_probe_tries);
+                }
+            }
+        }
+
         if (g_probe_on) {
             probe_tick(env);
         } else if (env->site_addr && g_exc_ready) {
@@ -1196,6 +1318,15 @@ int sky_hwbrk_start(SkyHookEnv *env)
     g_probe_on = 0;
     g_probe_locked = 0;
     g_probe_transition = 0;
+    g_probe_timeout = 0;
+    g_probe_tries = 0;
+    g_probe_last_try = 0;
+    snprintf(g_diag, sizeof(g_diag), "boot");
+    env->state->exc_ready = 0;
+    env->state->cand_n = 0;
+    env->state->probe_on = 0;
+    env->state->probe_locked = 0;
+    env->state->probe_timeout = 0;
     memset(g_step, 0, sizeof(g_step));
     memset(g_slot_site, 0, sizeof(g_slot_site));
     for (int s = 0; s < SKY_PROBE_SLOTS; s++) g_slot_cand[s] = -1;

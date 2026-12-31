@@ -1,6 +1,6 @@
 # sky_cage (iOS dylib)
 
-基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS dylib 插件（当前版本 **v1.3.55-ios**，内置对 `Sky-iOS-Gold` 的自动站点探测，见 §5.3）。
+基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS dylib 插件（当前版本 **v1.3.56-ios**，内置对 `Sky-iOS-Gold` 的自动站点探测，并修复了 MH_DYLIB slide 寻址导致的 `armed=0` 问题，见 §5.3 / §5.4）。
 
 > **仅限学习与安全研究用途。** 请勿用于盈利、作弊或破坏其他玩家的游戏体验；使用产生的一切后果由使用者自负。本项目与上游作者及游戏厂商无隶属关系。
 
@@ -161,7 +161,7 @@ dylib 加载后在自身所在目录查找 `placehook.cfg`（找不到时回退 
 |---|---|
 | `placehook.cfg` | 配置文件，保存即热重载 |
 | `placehook.log` | `LOG_APPLY` 次变换前后 3×3 + 平移行详录 |
-| `placehook_state.txt` | ~0.5s 刷新一次的状态快照（站点、武装线程数、命中/跳过计数、当前配置、拒绝原因等）；v1.3.55 增加 `auto=on:.. locked:.. group:.. cycles:.. cands:..`、`candN rva=.. hits=.. vt=.. qvt=.. qoff=.. noff=.. name='Prop_..'` 探测诊断行 |
+| `placehook_state.txt` | ~0.5s 刷新一次的状态快照（站点、武装线程数、命中/跳过计数、当前配置、拒绝原因等）；v1.3.56 增加 `auto=on:.. locked:.. group:.. cycles:.. cands:.. timeout:..`、`diag='...'`、`candN rva=.. hits=.. vt=.. qvt=.. qoff=.. noff=.. name='...'` 探测诊断行 |
 | `placehook_stop.txt` | 创建后安全摘除全部硬件断点与异常端口并停止 |
 
 ---
@@ -178,7 +178,7 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
   - `保存`：把当前参数写入 `placehook.cfg`（随后热重载生效）；
   - `重置`：恢复 `SCALE=1`、旋转与位移全 0；
   - `隐藏`：收起面板（悬浮球仍在，可再次点击展开）；
-- 状态行每 0.5s 刷新 `armed / hits / applied / threads / scale`；
+- 状态行每 0.5s 刷新 `arm=armed hit=hits ap=applied thr=armed_threads f=arm_fails c=候选数 ex=异常端口就绪`（v1.3.56 起把探测关键状态直接显示在面板上，不用再翻状态文件）；
 - 与已验证的 iOS Sky 悬浮窗方案一致：**不新建 UIWindow**，而是定位游戏当前 `keyWindow`（Scene 前台激活 → `isKeyWindow` → `windowLevel == Normal` 回退），把圆形按钮与面板 `addSubview` 到宿主窗口，并每 0.5s `bringSubviewToFront` 保持置顶；
 - 关于 0.5s 定时器：**悬浮球/窗口首次显示不依赖它**（由 `ui_init_thread` 等到 UIKit 就绪后经主队列 `build_ui` 直接挂载）；定时器只用于宿主切换场景/重建窗口时自动重新挂载与置顶，单次开销仅一次主线程轻量比较；
 - 若界面未出现，可查看同目录 `placehook_ui.txt`（记录 UI 初始化每一步状态）与 `placehook_state.txt` 中的 `ui=` 字段；
@@ -263,12 +263,34 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
 
 1. 启动后 `scan_text_sites` 扫描上述 4 指令模式得到候选表（本二进制为 23 个，**不硬编码地址**，游戏更新后自动重扫）；
 2. 用 6 个硬件断点槽（BVR0..5/BCR0..5）每 ~1.2s 轮换一组候选（共 4 组，约 5s 一轮），切换时单次遍历所有线程重写调试寄存器；单候选 2s 内命中超过 1500 次判定为 hot 并跳过（保护性能）；
-3. 每个候选前几次命中做只读采样：校验 `x1` 矩阵、`[x0]` 为镜像内 vtable，然后在对象 B（前 0x400 字节）及其指针成员 Q 中查找内联 `Prop_*` 名称；含 `Cage` 优先锁定，含 `Puzzle` 次之，否则完整轮询一轮后接受任意 `Prop_*`；
+3. 每个候选命中做只读采样（前 24 次逐次采样，之后每 32 次采样一次、最多 800 次）：校验 `x1` 矩阵、`[x0]` 为镜像内 vtable，然后在对象 B（前 0x400 字节）及其指针成员 Q 中查找内联对象名（支持 `Prop_*`、`PlaceCage`、`PuzzleCage` 等）；优先级 `PuzzleCage(3) > 其它 Cage(2，排除 Door/Collision/Ui) > Puzzle(1) > 其它 Prop_*(0)`。第 0 轮只接受 `prio≥2`，第 1 轮起接受 `prio≥1`，第 2 轮起才接受任意 `Prop_*`，避免误锁；
 4. 锁定后把观测值写入内存 `SkyCfg` 并切成单站点变换模式：`SITE_RVA`、`CAGE_B_VT_RVA=[B]-base`、`CAGE_Q_VT_RVA=[Q]-base`、`Q_OFF`、`Q_NAME_OFF`（若 `Prop_*` 名字直接内联在 B 中则 Q vtable 校验置 0 关闭）；
-5. 面板点「保存」会把自动探测到的参数写回 `placehook.cfg`，下次启动直接走显式站点；显式 `SITE_RVA` 若在新版本失效（4 指令校验失败）且 `AUTO_SITE=1` 也会自动回退探测；180s 未锁定则摘除全部探测槽并写状态；
-6. 兼容旧 cfg：`IMAGE_NAME` 为旧默认 `Sky` 或留空时，按 `Sky-iOS-Gold` → `Sky`/`Sky-iOS*` → 最大 `__TEXT` 镜像回退定位游戏镜像。
+5. 面板点「保存」会把自动探测到的参数写回 `placehook.cfg`，下次启动直接走显式站点；显式 `SITE_RVA` 若在新版本失效（4 指令校验失败）且 `AUTO_SITE=1` 也会自动回退探测；180s 未锁定则摘除全部探测槽并写状态（`timeout:1`，不再每轮重试）；
+6. 兼容旧 cfg：`IMAGE_NAME` 为旧默认 `Sky` 或留空时，按 `Sky-iOS-Gold` → `Sky`/`Sky-iOS*` → 最大 `__TEXT` 镜像回退定位游戏镜像；
+7. **v1.3.56 起**：启动期若镜像尚未加载或异常端口注册瞬时失败，看门狗会持续重试（前 6 次每 1s，之后每 10s）直到进入探测，不再“只尝试一次就永久 armed=0”。
 
 使用方式：启动游戏（默认 `ENABLED=1`、`SCALE=1.21`），进入放置模式**拿起笼子并保持放置预览约 6 秒**（覆盖 4 组候选）。锁定后 `placehook_state.txt` 变为 `auto=on:0 locked:1`，并出现 `site=... vt_rva=... q_vt_rva=... q_name_off=...`；正在预览/放置的笼子随后按 `SCALE` 缩放。探测期间只读采样、不写矩阵；可在状态文件 `auto=` / `candN ...` 行查看每个候选命中与采样情况。
+
+### 5.4 v1.3.56：为什么之前还是 `armed=0 / thr=0`（MH_DYLIB slide 寻址修复）
+
+真机 v1.3.55 截图显示面板正常、`armed=0 hits=0 applied=0 thr=0`。逐项排除符号/ABI/异常端口之后，定位到**扫描器没有加 ASLR slide**：
+
+- `Sky-iOS-Gold` 是 `MH_DYLIB`，`__TEXT.vmaddr = 0x100000000`、`__text.addr = 0x100004000`（链接期地址）。LiveContainer 用 `dlopen` 把它加载到**随机 slide 地址**（如 `0x104a00000`），此时 `_dyld_get_image_header()` 返回的是 slid 后的基址；
+- 旧 `image_text_range()` 直接把 `section.addr`（`0x100004000`，未 slid）当运行期地址交给 `vm_read_overwrite`。而 `0x100000000` 处实际是 **LiveContainer 自身的主可执行镜像**（或不可读内存），扫到的是别人的代码 → 候选数 0 → `probe_init()` 返回 0 → 从未武装任何线程 → `armed=0 thr=0`（且没有任何崩溃，与截图完全一致）；
+- 修复：`slide = base - __TEXT.vmaddr`，`runtime_text = section.addr + slide`（等价于 `base + (section.addr - __TEXT.vmaddr)`）。用真实二进制模拟 `base=0x104a00000` 验证：`runtime_text=0x104a04000`，扫描命中 **23 个候选**（RVA 与静态分析逐个一致：`0x47e8e4, 0x5637c8, …, 0x1b205c0`）。
+
+Windows 原版 vs iOS 版的关键差异（为什么不能照搬）：
+
+| 环节 | Windows 原版（x86-64） | iOS 版（arm64 / LiveContainer） |
+|---|---|---|
+| 目标模块 | `MH_EXECUTE` 主程序，代码地址 = 固定基址 + RVA | `MH_DYLIB` 被 `dlopen`，**基址随机（slide）**，所有 section/RVA 必须做 slide 换算 |
+| 站点定位 | 固定 RVA `0x100BF90`（特征 `55 48 89 E5 C5 FC 10 02`） | 运行期扫描 4 指令 setter 克隆（23 个，不硬编码地址） |
+| 触发机制 | `DR0` 执行断点 + VEH | `BVR/BCR` + Mach 异常端口 + `MDSCR_EL1.SS` 单步 |
+| 寄存器 | `rcx`=对象、`rdx`=矩阵 | `x0`=对象、`x1`=矩阵（`OBJ_REG=0/MTX_REG=1`） |
+| 绕过原指令 | `EFLAGS.RF` | 清 `BCR.EN` + 置 `SS` 单步，单步异常后再恢复 |
+| 对象识别 | 固定 vtable RVA + `Q_NAME_OFF` | 采样 `[B]` vtable 并在 B/Q 内存里匹配内联对象名（`Cage/Puzzle` 优先） |
+
+因此 iOS 版多出两个 Windows 没有的环节：**slide 换算**与**运行期站点/对象布局探测**；前者是本次 `armed=0` 的直接原因，后者依赖真机放置预览时的实际命中采样。
 
 ## 6. 测试与验证结果
 
@@ -290,6 +312,8 @@ VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/
   arm64e: ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=61
   # 61 个导入符号已对照 iPhoneOS 14.5 / 18.6 SDK tbd 全量核对，全部真实存在
   # 用与固件完全相同的判定条件对 Sky-iOS-Gold 做 C 版扫描复验：命中 23 个 setter 候选站点
+  # v1.3.56：模拟 MH_DYLIB 非零 slide（base=0x104a00000）复验 image_text_range：
+  #   runtime_text = base+0x4000，扫描候选 = 23（与静态分析 RVA 一致）
 ```
 
 受当前沙箱为 Linux 环境所限，**真机 ARM64 硬件断点异常闭环无法在宿主机执行**；核心矩阵/配置/命中处理逻辑已由 46 项单元测试覆盖，Mach-O 产物结构与 XNU ABI 已按 Apple 开源 XNU 源码逐项核对。真机首次使用建议按「高频已知函数装断点只计数 → 打印寄存器 → 只读矩阵 → 施加微小变换」顺序验证（与 DeepSeek 方案中的分阶段验证一致）。
@@ -300,7 +324,7 @@ VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/
 
 - **注入前提**：必须能把 dylib 加载进游戏进程（越狱，或 LiveContainer / TrollStore 等注入式环境）；`ARM_DEBUG_STATE64` 与 Mach 异常端口针对自身进程时一般无需额外 root。纯 App Store 原版进程受代码签名/Library Validation 限制，无法直接加载外部 dylib。
 - **版本相关偏移**：显式模式仍依赖 `SITE_RVA` / `PATTERN` / 寄存器号 / vtable RVA；v1.3.55 的自动探测会在版本更新后重扫 23 个 setter 候选并重新采样对象布局，但**依赖放置预览对象能读到 `Prop_*` 内联名**（`Cage/Puzzle` 优先）。若新版改了对象结构或取消预览对象，需要手动在 IDA 中重新定位 `SITE_RVA` 并填写 `CAGE_*`/`Q_*`（或发 `placehook_state.txt` 的 `auto=`/`candN` 诊断行以扩展探测规则）。
-- **自动探测使用方式与限制**：需在启动后 180 秒内进入放置模式并保持预览约 6 秒；命中过频（2 秒 >1500 次）的候选会被标记 hot 跳过；探测期间不写矩阵，锁定才生效。
+- **自动探测使用方式与限制**：需在启动后 180 秒内进入放置模式并保持预览约 6 秒；单个候选累计命中 >1500 次的会被标记 hot 跳过（保护性能，采样窗口内已做过最多 70 次采样）；探测期间只读不写矩阵，锁定后才生效；若 180s 超时，状态文件 `diag='probe timeout: ...'`、`candN hits=...` 可用来判断是“候选没被调用”还是“对象名没匹配”。
 - **硬件断点数量**：AArch64 提供 16 组 BVR/BCR，XNU 用户态通常开放前 6 组；自动探测使用 BVR0..5 / BCR0..5 六槽，锁定后单站点使用 `BRK_SLOT`（默认 0）。
 - **arm64e PAC / 链式修复**：`ANTI_DETECT` 的符号重绑定仅支持经典绑定（无 `LC_DYLD_CHAINED_FIXUPS`）的主可执行文件，并跳过 `__auth_got`；现代 arm64e 进程会自动跳过该功能（返回 0，不影响核心功能）。默认 `ANTI_DETECT=0`。
 - **GUI 范围**：已提供悬浮球 + 核心变换参数面板；PC 版的 ImGui/Esp/快捷键菜单尚未逐项移植，高级行为层（ACT / LOCK / RIDE / ESP）仍通过 `placehook.cfg` 配置。

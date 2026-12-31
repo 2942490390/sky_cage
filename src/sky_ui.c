@@ -435,7 +435,7 @@ static void build_ui(void *unused)
     if (!hdr) { ui_diag("header alloc failed"); return; }
     vmsg1(hdr, "setBackgroundColor:", msg_rgb(0.12, 0.28, 0.24, 0.95));
     vmsg_i(hdr, "setUserInteractionEnabled:", 1);
-    vmsg1(hdr, "addSubview:", make_label("sky_cage iOS  v1.3.55", 8, 8, pw - 16, 28, 15.0));
+    vmsg1(hdr, "addSubview:", make_label("sky_cage iOS  v1.3.56", 8, 8, pw - 16, 28, 15.0));
     g_pan_panel = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
         msg_cls(C("UIPanGestureRecognizer"), "alloc"), S("initWithTarget:action:"),
         g_controller, S("panPanel:"));
@@ -520,10 +520,10 @@ static void refresh_status(void *unused)
     SkyCfg *cfg = sky_cage_get_cfg();
     if (!st || !cfg) return;
     char buf[160];
-    snprintf(buf, sizeof(buf), "armed=%d hits=%llu applied=%llu thr=%llu scale=%.2f",
+    snprintf(buf, sizeof(buf), "arm=%d hit=%llu ap=%llu thr=%llu f=%llu c=%d ex=%d",
              (int)st->armed, (unsigned long long)st->hits,
              (unsigned long long)st->applied, (unsigned long long)st->armed_threads,
-             cfg->scale);
+             (unsigned long long)st->arm_fails, (int)st->cand_n, (int)st->exc_ready);
     vmsg1(g_status, "setText:", str(buf));
 }
 
