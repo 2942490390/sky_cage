@@ -221,7 +221,7 @@ static void imp_switch(id self, SEL _cmd, id sender)
     SkyCfg *cfg = sky_cage_get_cfg();
     if (!cfg || !sender) return;
     if (lmsg0(sender, "tag") == TAG_ENABLED) {
-        long on = ((long (*)(id, SEL))objc_msgSend)(sender, S("isOn"));
+        int on = ((int (*)(id, SEL))objc_msgSend)(sender, S("isOn"));
         cfg->enabled = (on != 0);
     }
 }
@@ -284,7 +284,13 @@ static id make_button(const char *title, int tag, double x, double y, double w, 
     id btn = msg_rect(msg_cls(C("UIButton"), "alloc"), "initWithFrame:", mkrect(x, y, w, h));
     ((void (*)(id, SEL, id, unsigned long))objc_msgSend)(btn, S("setTitle:forState:"), str(title), 0UL);
     vmsg1(btn, "setBackgroundColor:", msg_rgb(0.16, 0.42, 0.34, 0.95));
-    vmsg1(btn, "setTitleColor:", msg_rgb(1.0, 1.0, 1.0, 1.0));
+    /*
+     * 注意：UIButton 没有单参数 setTitleColor:，必须调用两参数 setTitleColor:forState:。
+     * 之前写成 vmsg1(btn, "setTitleColor:", color) 会在首次构建按钮时抛出
+     * "-[UIButton setTitleColor:]: unrecognized selector sent to instance" 直接闪退。
+     */
+    ((void (*)(id, SEL, id, unsigned long))objc_msgSend)(
+        btn, S("setTitleColor:forState:"), msg_rgb(1.0, 1.0, 1.0, 1.0), 0UL);
     vmsg_i(btn, "setTag:", tag);
     vmsg_d(msg0(btn, "layer"), "setCornerRadius:", 8.0);
     ((void (*)(id, SEL, id, SEL, unsigned long))objc_msgSend)(

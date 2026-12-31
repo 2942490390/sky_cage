@@ -218,7 +218,7 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
 
 ### 5.2 排错：注入后打开进程立即崩溃（v1.3.55 已修复）
 
-如果注入后 App 启动即闪退（而非仅界面不显示），根因在运行期代码与 ABI 声明，而不是签名。此版本逐项修复了以下 8 处致命问题（其中第 8 项是 12 月 30 日二次排查发现的最终崩溃点）：
+如果注入后 App 启动即闪退（而非仅界面不显示），根因在运行期代码与 ABI 声明，而不是签名。此版本逐项修复了以下 9 处致命问题（第 8 项为符号缺失导致的加载/首次调用崩溃，第 9 项为真机日志确认的按钮构造崩溃）：
 
 | # | 位置 | 问题 | 后果 | 修复 |
 |---|---|---|---|---|
@@ -230,6 +230,7 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
 | 6 | `sky_hwbrk.c` | 构造即注册 `EXC_MASK_BREAKPOINT`；`task_threads` 返回的线程端口从未释放；用 `pthread_equal(pthread_self, (pthread_t)port)` 跳自身无效 | 端口 table 泄漏；看门狗可能 suspend 自己导致挂死；默认无站点也接管异常 | 仅在 `site_addr != 0` 时懒注册异常端口（默认零侵入）；用 `pthread_threadid_np` + `thread_info` 精确跳过自身/异常/看门狗线程；逐个 `mach_port_deallocate` |
 | 7 | `sky_ui.c` | UISlider `setValue/setMinimumValue/setMaximumValue` 是 `float`，却按 `CGFloat(double)` 调用；`value` 按 double 读回 | 参数/返回值错位（值恒为 0 或 NaN），UI 数值异常 | 新增 `vmsg_f/fmsg0` 按 `float` 调用与读回 |
 | 8 | `sky_ui.c` | **`dispatch_get_main_queue()` 被当作导出函数导入**（实际是宏 `(&_dispatch_main_q)`，iOS 根本没有 `_dispatch_get_main_queue` 符号） | 加载器 `RTLD_NOW` 时 dlopen 阶段直接 Symbol not found；懒绑定时首次调用（引导线程启动 250ms 后调 `ui_classes_ready`）立即崩溃 —— 表现为"打开就闪退" | 改为引用 libdispatch 导出的数据符号 `_dispatch_main_q`（Mach-O `__dispatch_main_q`）取地址作为主队列 |
+| 9 | `sky_ui.c` `make_button` | 调用了不存在的单参数 **`-[UIButton setTitleColor:]`**（正确 API 是两参数 `setTitleColor:forState:`） | 面板构建到第一个按钮时抛 `unrecognized selector sent to instance` 闪退（真机崩溃栈：`make_button + 420 → build_ui`） | 改为 `setTitleColor:forState:`（state=0），并逐一审计全部 85 个动态 selector |
 
 另外两项稳定性改造：
 
