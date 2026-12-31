@@ -1,6 +1,6 @@
 # sky_cage (iOS dylib)
 
-基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS dylib 插件（当前版本 **v1.3.58-ios**，内置对 `Sky-iOS-Gold` 的自动站点探测；修复了 MH_DYLIB slide 寻址、`ex=0` 三级回退、滑块 tag 错位与日志目录回退，见 §5.3 / §5.4 / §5.5 / §5.6）。
+基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS dylib 插件（当前版本 **v1.3.59-ios**，内置对 `Sky-iOS-Gold` 的自动站点探测；修复了 MH_DYLIB slide 寻址、`ex=0` 三级回退、滑块 tag 错位、日志目录回退，并把诊断行移到面板顶部、压缩面板适配矮屏，见 §5.3 ~ §5.7）。
 
 > **仅限学习与安全研究用途。** 请勿用于盈利、作弊或破坏其他玩家的游戏体验；使用产生的一切后果由使用者自负。本项目与上游作者及游戏厂商无隶属关系。
 
@@ -319,6 +319,13 @@ Windows 原版 vs iOS 版的关键差异（为什么不能照搬）：
 - **滑块 tag 错位（确凿 bug）**：`make_slider` 用 `setTag:100+TAG_x` 存 tag（SCALE=102…），而 `imp_slider` 的 `switch` 比较的是原始 `TAG_SCALE(2)..TAG_DZ(8)`，102..108 永远落入 `default: return` —— 拖动滑块后内存配置与数值标签**都**不会更新（开关/按钮的 tag 是原始值，所以它们一直正常）。修复：回调里先 `tag -= 100`。
 - **日志目录回退**：若插件目录不可写，`placehook_state.txt / placehook_ui.txt / placehook.cfg` 的 `fopen` 会静默失败，表现为“没有任何日志文件”。现在启动时用真实写文件探测，依次回退：dylib 同目录 → 沙盒 `HOME/Documents` → `/tmp`；实际使用的目录与 cfg 是否加载成功显示在诊断行 `dir=.. cfg=..`，`placehook_ui.txt` / `placehook_state.txt` / `placehook.log` 都写在同一目录。
 - 注意：`placehook.log`（变换前后矩阵详录）只有 `LOG_APPLY` 次变换真正发生时才会创建；`placehook_state.txt` 由看门狗每 0.5s 刷新；没有这两者中的前者属正常，两者都没有则看诊断行的 `dir=`。
+
+### 5.7 v1.3.59：诊断行置顶、面板压缩与引擎第二启动通道
+
+- 真机 v1.3.58 截图证明滑块修复生效（SCALE/YAW 等可拖动），但 `ex=0` 依旧且诊断行被面板底部裁掉——该设备上 508pt 面板超出可视区域。v1.3.59：面板压缩到 **448pt**（状态行 38 / 诊断行 64 / ENABLED 114 / 滑条 150+37i / 按钮 406），矮屏不再溢出；
+- **诊断行移到面板顶部**（状态行正下方，3 行），任何截图都能看到；并同步 0.5s 覆盖写入 `placehook_ui.txt`（`img ...` / `dir=.. cfg=..` / `exc ...` / `probe ...`），拿不到截图时直接发这个文件；
+- 新增 **`sky_engine_kick()`** 第二启动通道：UI 引导线程在界面就绪后每 2s 检查 `exc_ready`，为 0 就再试一次异常端口注册并按需启动探测（`probe_init` 加了重入保护）——即使看门狗线程异常，引擎也能启动；
+- 配置兜底：`SITE_RVA=0` 且 `AUTO_SITE=0` 的矛盾配置（会让插件完全惰性）自动按 `AUTO_SITE=1` 运行并在 `rej` 中记录。
 
 ## 6. 测试与验证结果
 

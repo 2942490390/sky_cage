@@ -256,6 +256,11 @@ int sky_cfg_load(SkyCfg *c, const char *path, char *rej, size_t rejsz)
     c->mtx_reg = (c->mtx_reg >= 0 && c->mtx_reg < 29) ? c->mtx_reg : 1;
     c->brk_slot = (c->brk_slot >= 0 && c->brk_slot < 16) ? c->brk_slot : 0;
     c->matrix_mode = (c->matrix_mode == 1) ? 1 : 0;
+    if (c->site_rva == 0 && !c->auto_site) {
+        /* SITE_RVA=0 且 AUTO_SITE=0 会让插件完全惰性（ex/armed 永远为 0）；按自动探测运行 */
+        c->auto_site = 1;
+        rej_note(rej, rejsz, "AUTO_SITE=0 with SITE_RVA=0 -> auto on");
+    }
     (void)line_no;
     return 1;
 }

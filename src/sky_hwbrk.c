@@ -195,12 +195,14 @@ static volatile uint64_t g_probe_t0 = 0;
 static volatile uint64_t g_probe_win_t0 = 0;
 static int           g_slot_cand[SKY_PROBE_SLOTS];
 static volatile int  g_probe_timeout = 0;   /* 探测超时后不再自动重试 */
+static volatile int  g_probe_starting = 0;  /* probe_init 重入保护 */
 static int           g_probe_tries = 0;
 static uint64_t      g_probe_last_try = 0;
 static char          g_diag[128] = "init";
 static char          g_imginfo[128] = "img: -";
 
 static void write_state(SkyHookEnv *env);
+static int  ensure_exc_port(void);
 
 static uint64_t now_ms(void)
 {
@@ -735,6 +737,8 @@ static void probe_arm_current(SkyHookEnv *env, int force)
 static int probe_init(SkyHookEnv *env)
 {
     if (g_probe_on || !env || !env->image_base) return 0;
+    if (g_probe_starting) return 0;          /* 看门狗与 UI 引导线程可能并发调用 */
+    g_probe_starting = 1;
     memset(g_cand, 0, sizeof(g_cand));
     g_cand_n = 0;
     for (int i = 0; i < SKY_HW_SLOTS; i++) __atomic_store_n(&g_slot_site[i], 0, __ATOMIC_RELEASE);
@@ -743,6 +747,7 @@ static int probe_init(SkyHookEnv *env)
     if (!image_text_range(env->image_base, &ta, &ts)) {
         snprintf(g_diag, sizeof(g_diag), "probe: no __text (base=%llX)",
                  (unsigned long long)env->image_base);
+        g_probe_starting = 0;
         return 0;
     }
     probe_scan_sites(env, ta, ts);
@@ -750,6 +755,7 @@ static int probe_init(SkyHookEnv *env)
     if (g_cand_n <= 0) {
         snprintf(g_diag, sizeof(g_diag), "probe: 0 candidates (text=%llX size=%llX)",
                  (unsigned long long)ta, (unsigned long long)ts);
+        g_probe_starting = 0;
         return 0;
     }
     g_probe_group = 0;
@@ -764,11 +770,34 @@ static int probe_init(SkyHookEnv *env)
     env->state->probe_on = 1;
     probe_arm_current(env, 1);
     env->state->armed = 1;
+    g_probe_starting = 0;
     snprintf(g_diag, sizeof(g_diag), "probe on: cand=%d rva0=%06llX thr=%llu fail=%llu",
              g_cand_n, (unsigned long long)g_cand[0].rva,
              (unsigned long long)env->state->armed_threads,
              (unsigned long long)env->state->arm_fails);
     return 1;
+}
+
+/*
+ * v1.3.59：独立于看门狗的第二条启动通道。
+ * UI 引导线程在界面就绪后每 2s 调用一次：异常端口还没就绪就再试一次，
+ * 成功且需要自动探测时直接启动 probe（避免看门狗线程异常导致引擎永不启动）。
+ */
+void sky_engine_kick(void)
+{
+    SkyHookEnv *env = g_env;
+    if (!env || !env->cfg || !env->state) return;
+    if (g_exc_ready || g_probe_on || g_probe_locked || g_probe_timeout) return;
+    if (!env->cfg->auto_site || env->site_addr) return;
+    if (!ensure_exc_port()) return;
+    uint64_t ib = 0;
+    uint64_t ns = sky_resolve_site(env->cfg, &ib);
+    if (ib) env->image_base = ib;
+    if (ns && site_looks_valid(ns)) {
+        apply_single_site(env, ns);
+    } else if (env->image_base) {
+        probe_init(env);
+    }
 }
 
 static void probe_abort(SkyHookEnv *env)

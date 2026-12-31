@@ -44,6 +44,7 @@ int  sky_handle_breakpoint(SkyHookEnv *env, const SkyRegs *regs, int *reason);
 #if SKY_TARGET_APPLE
 int      sky_hwbrk_start(SkyHookEnv *env);
 const char *sky_hwbrk_diag(void);
+void       sky_engine_kick(void);
 void     sky_hwbrk_stop(void);
 int      sky_hwbrk_arm_all(SkyHookEnv *env);
 uint64_t sky_resolve_site(const SkyCfg *cfg, uint64_t *image_base_out);

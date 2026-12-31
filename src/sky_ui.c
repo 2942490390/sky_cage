@@ -428,7 +428,10 @@ static void build_ui(void *unused)
     vmsg1(g_window, "addSubview:", g_ball);
 
     /* 参数面板 */
-    double pw = 296.0, ph = 508.0;
+    /*
+     * v1.3.59：面板压缩到 448pt（旧 508pt 在部分设备上超出屏幕、底部诊断被裁掉）。
+     */
+    double pw = 296.0, ph = 448.0;
     double px = (sb.size.width - pw) / 2.0;
     double py = (sb.size.height - ph) / 2.0;
     g_panel = msg_rect(msg_cls(cls_view, "alloc"), "initWithFrame:", mkrect(px, py, pw, ph));
@@ -451,21 +454,27 @@ static void build_ui(void *unused)
     vmsg1(g_panel, "addSubview:", hdr);
 
     /* 状态行 */
-    g_status = make_label("arm=0 hit=0 ap=0 thr=0 f=0 c=0 ex=0", 10, 48, pw - 20, 30, 11.0);
+    g_status = make_label("arm=0 hit=0 ap=0 thr=0 f=0 c=0 ex=0", 10, 38, pw - 20, 24, 11.0);
     vmsg1(g_panel, "addSubview:", g_status);
 
-    /* 诊断行（3 行）：镜像解析 / 实际使用的文件目录 / 异常端口与探测状态 */
-    g_diag_label = make_label("diag", 8, 466, pw - 16, 40, 8.5);
+    /*
+     * 诊断行（3 行）紧贴状态行放在面板顶部：
+     *   img n=.. pick=.. base=.. auto=..   镜像解析
+     *   dir=.. cfg=..                      日志实际目录
+     *   exc ok:.. / exc FAIL:.. / probe..  异常端口与探测状态
+     * 旧版放在面板底部，在屏幕较矮的设备上被裁掉，导致拿不到失败原因。
+     */
+    g_diag_label = make_label("diag", 8, 64, pw - 16, 46, 9.0);
     if (g_diag_label) {
         vmsg_i(g_diag_label, "setNumberOfLines:", 3L);
         vmsg1(g_panel, "addSubview:", g_diag_label);
     }
 
     /* ENABLED 开关 */
-    id en_lb = make_label("ENABLED", 12, 82, 120, 26, 13.0);
+    id en_lb = make_label("ENABLED", 12, 114, 120, 26, 13.0);
     vmsg1(g_panel, "addSubview:", en_lb);
     SkyCfg *cfg = sky_cage_get_cfg();
-    id en_sw = msg_rect(msg_cls(C("UISwitch"), "alloc"), "initWithFrame:", mkrect(pw - 74, 80, 54, 30));
+    id en_sw = msg_rect(msg_cls(C("UISwitch"), "alloc"), "initWithFrame:", mkrect(pw - 74, 112, 54, 30));
     vmsg_i(en_sw, "setTag:", TAG_ENABLED);
     ((void (*)(id, SEL, int))objc_msgSend)(en_sw, S("setOn:"), cfg ? cfg->enabled : 1);
     ((void (*)(id, SEL, id, SEL, unsigned long))objc_msgSend)(
@@ -475,7 +484,7 @@ static void build_ui(void *unused)
 
     /* 7 个参数滑条 */
     for (int i = 0; i < SKY_SLIDER_N; i++) {
-        double y = 116 + i * 44.0;
+        double y = 150.0 + i * 37.0;
         id nm = make_label(k_sliders[i].label, 12, y, 70, 22, 12.0);
         vmsg1(g_panel, "addSubview:", nm);
         double minv = -10.0, maxv = 10.0, val = 0.0;
@@ -496,7 +505,7 @@ static void build_ui(void *unused)
     }
 
     /* 底部 3 个按钮 */
-    double by = 116 + SKY_SLIDER_N * 44.0 + 6.0;
+    double by = 150.0 + (SKY_SLIDER_N - 1) * 37.0 + 34.0;
     vmsg1(g_panel, "addSubview:", make_button("保存", TAG_BTN_SAVE,   10, by, 86, 34));
     vmsg1(g_panel, "addSubview:", make_button("重置", TAG_BTN_RESET, 105, by, 86, 34));
     vmsg1(g_panel, "addSubview:", make_button("隐藏", TAG_BTN_HIDE,  200, by, 86, 34));
@@ -540,7 +549,22 @@ static void refresh_status(void *unused)
              (unsigned long long)st->applied, (unsigned long long)st->armed_threads,
              (unsigned long long)st->arm_fails, (int)st->cand_n, (int)st->exc_ready);
     vmsg1(g_status, "setText:", str(buf));
-    if (g_diag_label) vmsg1(g_diag_label, "setText:", str(sky_hwbrk_diag()));
+    if (g_diag_label) {
+        const char *d = sky_hwbrk_diag();
+        vmsg1(g_diag_label, "setText:", str(d));
+        /* 同步写入 placehook_ui.txt：截图之外也有诊断记录（0.5s 一次，覆盖写） */
+        SkyCfg *cf = sky_cage_get_cfg();
+        if (cf && cf->cfg_path[0]) {
+            char path[560];
+            snprintf(path, sizeof(path), "%s", cf->cfg_path);
+            char *p = strstr(path, "placehook.cfg");
+            if (p) {
+                memcpy(p, "placehook_ui.txt", 16); p[16] = 0;
+                FILE *fp = fopen(path, "w");
+                if (fp) { fprintf(fp, "%s\n", d); fflush(fp); fclose(fp); }
+            }
+        }
+    }
 }
 
 static void *status_thread(void *arg)
@@ -570,6 +594,16 @@ static void *ui_init_thread(void *arg)
             ui_diag("waiting for UIKit");
         }
         usleep(300000);   /* 持续重试：插件可能先于 UIKit 初始化被加载 */
+    }
+    /*
+     * v1.3.59：界面就绪后作为引擎的第二条启动通道。
+     * 若看门狗/异常端口因任何原因未启动，这里每 2s 补一次（exc_ready 为 0 时）。
+     */
+    for (;;) {
+        if (g_ui_stopping) break;
+        SkyState *st = sky_cage_get_state();
+        if (st && !st->exc_ready) sky_engine_kick();
+        usleep(2000000);
     }
     return NULL;
 }
