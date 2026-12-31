@@ -1,6 +1,6 @@
 # sky_cage (iOS dylib)
 
-基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS dylib 插件（当前版本 **v1.3.57-ios**，内置对 `Sky-iOS-Gold` 的自动站点探测，修复了 MH_DYLIB slide 寻址，并针对 `ex=0`（异常端口注册失败）加入三级回退与面板实时诊断，见 §5.3 / §5.4 / §5.5）。
+基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS dylib 插件（当前版本 **v1.3.58-ios**，内置对 `Sky-iOS-Gold` 的自动站点探测；修复了 MH_DYLIB slide 寻址、`ex=0` 三级回退、滑块 tag 错位与日志目录回退，见 §5.3 / §5.4 / §5.5 / §5.6）。
 
 > **仅限学习与安全研究用途。** 请勿用于盈利、作弊或破坏其他玩家的游戏体验；使用产生的一切后果由使用者自负。本项目与上游作者及游戏厂商无隶属关系。
 
@@ -178,7 +178,7 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
   - `保存`：把当前参数写入 `placehook.cfg`（随后热重载生效）；
   - `重置`：恢复 `SCALE=1`、旋转与位移全 0；
   - `隐藏`：收起面板（悬浮球仍在，可再次点击展开）；
-- 状态行每 0.5s 刷新 `arm=armed hit=hits ap=applied thr=armed_threads f=arm_fails c=候选数 ex=异常端口就绪`；v1.3.57 起面板底部新增**诊断行**，实时显示 `img n=.. pick=.. base=.. auto=..` 与 `exc ok:.. / exc FAIL:..`、`probe on: cand=..`、`locked: rva=.. name=..`；
+- 状态行每 0.5s 刷新 `arm=armed hit=hits ap=applied thr=armed_threads f=arm_fails c=候选数 ex=异常端口就绪`；面板底部**诊断行**（3 行）实时显示：`img n=.. pick=.. base=.. auto=..`、`dir=<实际日志目录> cfg=<ok|missing>`、`exc ok:.. / exc FAIL:.. / probe on:.. / locked:..`；
 - 与已验证的 iOS Sky 悬浮窗方案一致：**不新建 UIWindow**，而是定位游戏当前 `keyWindow`（Scene 前台激活 → `isKeyWindow` → `windowLevel == Normal` 回退），把圆形按钮与面板 `addSubview` 到宿主窗口，并每 0.5s `bringSubviewToFront` 保持置顶；
 - 关于 0.5s 定时器：**悬浮球/窗口首次显示不依赖它**（由 `ui_init_thread` 等到 UIKit 就绪后经主队列 `build_ui` 直接挂载）；定时器只用于宿主切换场景/重建窗口时自动重新挂载与置顶，单次开销仅一次主线程轻量比较；
 - 若界面未出现，可查看同目录 `placehook_ui.txt`（记录 UI 初始化每一步状态）与 `placehook_state.txt` 中的 `ui=` 字段；
@@ -314,6 +314,12 @@ Windows 原版 vs iOS 版的关键差异（为什么不能照搬）：
 
 为什么与 Windows 原版不同：Windows 上 `AddVectoredExceptionHandler` 是进程内注册、无端口/策略概念，也不涉及 `MH_DYLIB`/ASLR；iOS 必须通过 Mach 异常端口接管 `EXC_BREAKPOINT`，这一步受任务 IPC 策略与端口权限约束，所以需要上述回退与显式诊断。
 
+### 5.6 v1.3.58：滑块不生效的 tag 错位 bug 与日志目录回退
+
+- **滑块 tag 错位（确凿 bug）**：`make_slider` 用 `setTag:100+TAG_x` 存 tag（SCALE=102…），而 `imp_slider` 的 `switch` 比较的是原始 `TAG_SCALE(2)..TAG_DZ(8)`，102..108 永远落入 `default: return` —— 拖动滑块后内存配置与数值标签**都**不会更新（开关/按钮的 tag 是原始值，所以它们一直正常）。修复：回调里先 `tag -= 100`。
+- **日志目录回退**：若插件目录不可写，`placehook_state.txt / placehook_ui.txt / placehook.cfg` 的 `fopen` 会静默失败，表现为“没有任何日志文件”。现在启动时用真实写文件探测，依次回退：dylib 同目录 → 沙盒 `HOME/Documents` → `/tmp`；实际使用的目录与 cfg 是否加载成功显示在诊断行 `dir=.. cfg=..`，`placehook_ui.txt` / `placehook_state.txt` / `placehook.log` 都写在同一目录。
+- 注意：`placehook.log`（变换前后矩阵详录）只有 `LOG_APPLY` 次变换真正发生时才会创建；`placehook_state.txt` 由看门狗每 0.5s 刷新；没有这两者中的前者属正常，两者都没有则看诊断行的 `dir=`。
+
 ## 6. 测试与验证结果
 
 ```text
@@ -330,9 +336,9 @@ test_sky_cage: 46 passed, 0 failed
 
 $ make verify
 VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/签名页哈希均符合预期
-  arm64:  ... constructor=True sig=ad-hoc(..., 30 pages, 122880B) imports=62
-  arm64e: ... constructor=True sig=ad-hoc(..., 30 pages, 122880B) imports=62
-  # 62 个导入符号已对照 iPhoneOS 14.5 / 18.6 SDK tbd 全量核对，全部真实存在（新增 _thread_set_exception_ports）
+  arm64:  ... constructor=True sig=ad-hoc(..., 31 pages, 126976B) imports=63
+  arm64e: ... constructor=True sig=ad-hoc(..., 31 pages, 126976B) imports=63
+  # 63 个导入符号已对照 iPhoneOS 14.5 / 18.6 SDK tbd 全量核对（新增 _thread_set_exception_ports、_getenv）
   # 用与固件完全相同的判定条件对 Sky-iOS-Gold 做 C 版扫描复验：命中 23 个 setter 候选站点
   # v1.3.56：模拟 MH_DYLIB 非零 slide（base=0x104a00000）复验 image_text_range：
   #   runtime_text = base+0x4000，扫描候选 = 23（与静态分析 RVA 一致）

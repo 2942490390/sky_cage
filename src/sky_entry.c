@@ -19,8 +19,41 @@ static SkyCfg   g_cfg;
 static SkyState g_state;
 static SkyHookEnv g_env;
 static int      g_inited = 0;
+static int      g_cfg_loaded = 0;
+static char     g_dir_base[24] = "plugin";
 
 const char *sky_cage_version(void) { return SKY_VER; }
+const char *sky_dir_note(void)
+{
+    static char buf[48];
+    snprintf(buf, sizeof(buf), "dir=%s cfg=%s", g_dir_base, g_cfg_loaded ? "ok" : "missing");
+    return buf;
+}
+
+/*
+ * v1.3.58：插件目录可能不可写（fopen 静默失败 -> 没有任何日志文件）。
+ * 依次尝试：dylib 同目录 -> 沙盒 HOME/Documents -> /tmp，用真实写文件探测。
+ */
+static void ensure_writable_paths(SkyCfg *c)
+{
+    FILE *fp = fopen(c->state_path, "w");
+    if (fp) { fclose(fp); strcpy(g_dir_base, "plugin"); return; }
+
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        snprintf(c->cfg_path,   sizeof(c->cfg_path),   "%s/Documents/placehook.cfg", home);
+        snprintf(c->log_path,   sizeof(c->log_path),   "%s/Documents/placehook.log", home);
+        snprintf(c->state_path, sizeof(c->state_path), "%s/Documents/placehook_state.txt", home);
+        fp = fopen(c->state_path, "w");
+        if (fp) { fclose(fp); strcpy(g_dir_base, "HOME/Documents"); return; }
+    }
+    snprintf(c->cfg_path,   sizeof(c->cfg_path),   "/tmp/placehook.cfg");
+    snprintf(c->log_path,   sizeof(c->log_path),   "/tmp/placehook.log");
+    snprintf(c->state_path, sizeof(c->state_path), "/tmp/placehook_state.txt");
+    fp = fopen(c->state_path, "w");
+    if (fp) { fclose(fp); strcpy(g_dir_base, "tmp"); return; }
+    strcpy(g_dir_base, "none");
+}
 int sky_cage_armed(void) { return (int)g_state.armed; }
 SkyCfg *sky_cage_get_cfg(void) { return &g_cfg; }
 SkyState *sky_cage_get_state(void) { return &g_state; }
@@ -76,13 +109,16 @@ int sky_cage_main(void)
 
     sky_cfg_init(&g_cfg);
     resolve_paths(&g_cfg);
+    ensure_writable_paths(&g_cfg);
     char rej[96];
-    if (!sky_cfg_load(&g_cfg, g_cfg.cfg_path, rej, sizeof(rej))) {
+    g_cfg_loaded = sky_cfg_load(&g_cfg, g_cfg.cfg_path, rej, sizeof(rej)) ? 1 : 0;
+    if (!g_cfg_loaded) {
         /* 配置文件不存在时仍以默认值运行，但不武装断点（SITE_RVA=0） */
         strcpy(g_cfg.rej, "cfg missing");
     } else {
         strcpy(g_cfg.rej, rej);
     }
+
 
     memset(&g_state, 0, sizeof(g_state));
     memset(&g_env, 0, sizeof(g_env));

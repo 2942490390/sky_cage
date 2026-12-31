@@ -97,6 +97,7 @@ ALLOWED_UNDEFS = {
     '_vsnprintf',
     'dyld_stub_binder',
     '_thread_set_exception_ports',
+    '_getenv',
 }
 
 

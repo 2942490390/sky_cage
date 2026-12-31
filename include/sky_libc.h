@@ -62,6 +62,7 @@ extern float sinf(float);
 extern unsigned int sleep(unsigned int);
 extern int   usleep(unsigned int);
 extern long  time(long *);
+extern char *getenv(const char *);
 #endif
 
 #endif /* SKY_LIBC_H */

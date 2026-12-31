@@ -16,6 +16,7 @@
  *   - 不再调用 stat()（手写 Darwin struct stat 尺寸错误会栈溢出），改用 access()/fopen()。
  */
 #include "sky_hwbrk.h"
+#include "sky_entry.h"
 #include "sky_libc.h"
 #if SKY_HAS_APPLE_SDK || !defined(SKY_CROSS_IOS)
 #  include <string.h>
@@ -1434,8 +1435,8 @@ int sky_hwbrk_arm_all(SkyHookEnv *env)
 
 const char *sky_hwbrk_diag(void)
 {
-    static char buf[300];
-    snprintf(buf, sizeof(buf), "%s\n%s", g_imginfo, g_diag);
+    static char buf[320];
+    snprintf(buf, sizeof(buf), "%s\n%s\n%s", g_imginfo, sky_dir_note(), g_diag);
     return buf;
 }
 

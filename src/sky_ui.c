@@ -195,7 +195,13 @@ static void imp_slider(id self, SEL _cmd, id sender)
     (void)self; (void)_cmd;
     SkyCfg *cfg = sky_cage_get_cfg();
     if (!cfg || !sender) return;
+    /*
+     * 关键修复（v1.3.58）：make_slider 用 setTag:100+TAG_x 存 tag（SCALE=102...），
+     * 这里必须先减回 100；旧代码直接拿 102..108 与 TAG_SCALE(2)..TAG_DZ(8) 比较，
+     * 永远落入 default:return -> 滑块拖动后 cfg 与数值标签都永远不变。
+     */
     long tag = lmsg0(sender, "tag");
+    if (tag >= 100) tag -= 100;
     float v = fmsg0(sender, "value");
     switch (tag) {
         case TAG_SCALE: cfg->scale = v; break;
@@ -448,10 +454,10 @@ static void build_ui(void *unused)
     g_status = make_label("arm=0 hit=0 ap=0 thr=0 f=0 c=0 ex=0", 10, 48, pw - 20, 30, 11.0);
     vmsg1(g_panel, "addSubview:", g_status);
 
-    /* 诊断行（第二行）：镜像解析结果 + 异常端口注册失败步骤与返回码 */
-    g_diag_label = make_label("diag", 8, 468, pw - 16, 36, 9.0);
+    /* 诊断行（3 行）：镜像解析 / 实际使用的文件目录 / 异常端口与探测状态 */
+    g_diag_label = make_label("diag", 8, 466, pw - 16, 40, 8.5);
     if (g_diag_label) {
-        vmsg_i(g_diag_label, "setNumberOfLines:", 2L);
+        vmsg_i(g_diag_label, "setNumberOfLines:", 3L);
         vmsg1(g_panel, "addSubview:", g_diag_label);
     }
 
