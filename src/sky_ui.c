@@ -435,7 +435,7 @@ static void build_ui(void *unused)
     if (!hdr) { ui_diag("header alloc failed"); return; }
     vmsg1(hdr, "setBackgroundColor:", msg_rgb(0.12, 0.28, 0.24, 0.95));
     vmsg_i(hdr, "setUserInteractionEnabled:", 1);
-    vmsg1(hdr, "addSubview:", make_label("sky_cage iOS  v1.3.54", 8, 8, pw - 16, 28, 15.0));
+    vmsg1(hdr, "addSubview:", make_label("sky_cage iOS  v1.3.55", 8, 8, pw - 16, 28, 15.0));
     g_pan_panel = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
         msg_cls(C("UIPanGestureRecognizer"), "alloc"), S("initWithTarget:action:"),
         g_controller, S("panPanel:"));

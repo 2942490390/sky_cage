@@ -76,6 +76,7 @@ ALLOWED_UNDEFS = {
     '_snprintf',
     '_strchr',
     '_strcmp',
+    '_strncmp',
     '_strcpy',
     '_strlen',
     '_strrchr',

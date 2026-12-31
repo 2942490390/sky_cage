@@ -134,13 +134,35 @@ int sky_handle_breakpoint(SkyHookEnv *env, const SkyRegs *regs, int *reason)
 #include "sky_rebind.h"
 #include "sky_ui.h"
 
-#define SKY_STEP_MAX 128
+#define SKY_STEP_MAX          128
+#define SKY_HW_SLOTS          16
+#define SKY_PROBE_MAX         32
+#define SKY_PROBE_SLOTS       6
+#define SKY_PROBE_WIN_MS      1200
+#define SKY_PROBE_TIMEOUT_MS  180000
 
 typedef struct {
-    uint64_t key;      /* thread identifier（稳定，不随 port name 变化） */
+    uint64_t key;
     uint64_t site;
+    int32_t  slot;
+    uint32_t pad;
     uint64_t stamp;
 } SkyStepSlot;
+
+/* 候选“世界矩阵 setter”站点（自动探测用） */
+typedef struct {
+    uint64_t rva;          /* 相对 image base（即 __TEXT vmaddr）的 RVA */
+    uint64_t site;         /* 运行期绝对地址 */
+    volatile uint64_t hits;
+    int      have_prop;
+    int      prop_prio;    /* 2=名字含 Cage，1=含 Puzzle，0=其它 Prop_* */
+    int      hot;          /* 命中过频，放弃该候选（保护性能） */
+    uint64_t b_vt_rva;
+    uint64_t q_vt_rva;
+    uint32_t q_off;
+    uint32_t name_off;
+    char     name[48];
+} SkyProbeCand;
 
 static SkyHookEnv  *g_env = NULL;
 static mach_port_t  g_exc_port = MACH_PORT_NULL;
@@ -154,6 +176,23 @@ static uint64_t     g_watch_tid = 0;
 static SkyStepSlot  g_step[SKY_STEP_MAX];
 static volatile int g_step_n = 0;
 static uint64_t     g_start_ms = 0;
+
+/* 当前生效的槽位→站点表（异常线程读、看门狗写；64 位对齐访问原子） */
+static uint64_t g_slot_site[SKY_HW_SLOTS];
+
+/* 自动探测状态 */
+static SkyProbeCand  g_cand[SKY_PROBE_MAX];
+static volatile int  g_cand_n = 0;
+static volatile int  g_probe_on = 0;
+static volatile int  g_probe_transition = 0;
+static volatile int  g_probe_locked = 0;
+static volatile int  g_probe_group = 0;
+static volatile int  g_probe_cycles = 0;
+static volatile uint64_t g_probe_t0 = 0;
+static volatile uint64_t g_probe_win_t0 = 0;
+static int           g_slot_cand[SKY_PROBE_SLOTS];
+
+static void write_state(SkyHookEnv *env);
 
 static uint64_t now_ms(void)
 {
@@ -197,10 +236,12 @@ static void port_dealloc(thread_t th)
     if (th) mach_port_deallocate(mach_task_self(), th);
 }
 
-static int step_mark(uint64_t key, uint64_t site)
+static int step_mark(uint64_t key, uint64_t site, int slot)
 {
     for (int i = 0; i < SKY_STEP_MAX; i++) {
-        if (g_step[i].key == key && g_step[i].site == site) {
+        if (g_step[i].key == key) {
+            g_step[i].site = site;
+            g_step[i].slot = slot;
             g_step[i].stamp = now_ms();
             return 1;
         }
@@ -208,17 +249,22 @@ static int step_mark(uint64_t key, uint64_t site)
     int idx = g_step_n % SKY_STEP_MAX;
     g_step[idx].key = key;
     g_step[idx].site = site;
+    g_step[idx].slot = slot;
     g_step[idx].stamp = now_ms();
     g_step_n++;
     return 1;
 }
 
-static int step_take(uint64_t key)
+static int step_take(uint64_t key, uint64_t *site_out, int *slot_out)
 {
+    if (!key) return 0;
     for (int i = 0; i < SKY_STEP_MAX; i++) {
         if (g_step[i].key == key) {
+            if (site_out) *site_out = g_step[i].site;
+            if (slot_out) *slot_out = g_step[i].slot;
             g_step[i].key = 0;
             g_step[i].site = 0;
+            g_step[i].slot = -1;
             return 1;
         }
     }
@@ -260,20 +306,6 @@ static void regs_from_state(const arm_thread_state64_t *s, SkyRegs *r)
     r->cpsr = s->__cpsr;
 }
 
-static int arm_thread_debug(thread_t th, uint64_t site, uint64_t bcr_value, int slot)
-{
-    arm_debug_state64_t dbg;
-    memset(&dbg, 0, sizeof(dbg));
-    mach_msg_type_number_t cnt = ARM_DEBUG_STATE64_COUNT;
-    if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &cnt) != KERN_SUCCESS) {
-        return 0;
-    }
-    dbg.__bvr[slot] = site;
-    dbg.__bcr[slot] = bcr_value;
-    return thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg,
-                            ARM_DEBUG_STATE64_COUNT) == KERN_SUCCESS;
-}
-
 static int is_own_thread(uint64_t tid, thread_t th)
 {
     uint64_t my = cur_tid();
@@ -282,33 +314,68 @@ static int is_own_thread(uint64_t tid, thread_t th)
     return 0;
 }
 
-int sky_hwbrk_arm_all(SkyHookEnv *env)
+/*
+ * 把 sites[] 描述的多槽位硬件断点应用到所有线程。
+ *   sites[s] == 0 表示该槽清空；force=1 时强制重写并清 MDSCR.SS（切换/解锁时用）。
+ * 返回成功武装的线程数。
+ */
+static int apply_slots_all(SkyHookEnv *env, const uint64_t sites[SKY_HW_SLOTS], int force)
 {
-    if (!env || !env->cfg || !env->state || !env->site_addr) return 0;
+    if (!env || !env->cfg || !env->state) return 0;
     thread_t *threads = NULL;
     mach_msg_type_number_t count = 0;
     if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS || !threads) return 0;
-
     uint64_t ok = 0, fail = 0;
-    int slot = env->cfg->brk_slot;
     uint64_t bcr = env->cfg->bcr_value;
     for (mach_msg_type_number_t i = 0; i < count; i++) {
         thread_t th = threads[i];
         uint64_t tid = tid_of_port(th);
         if (is_own_thread(tid, th)) { port_dealloc(th); continue; }
 
-        /* 先无侵入读取：已正确武装的线程直接跳过，不 suspend */
         arm_debug_state64_t dbg;
         mach_msg_type_number_t dcnt = ARM_DEBUG_STATE64_COUNT;
-        if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dcnt) == KERN_SUCCESS &&
-            dbg.__bvr[slot] == env->site_addr && dbg.__bcr[slot] == bcr) {
-            ok++;
+        if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dcnt) != KERN_SUCCESS) {
+            fail++;
             port_dealloc(th);
             continue;
         }
+        int need = force ? 1 : 0;
+        if (!need) {
+            for (int s = 0; s < SKY_HW_SLOTS; s++) {
+                uint64_t want = sites[s];
+                if (want) {
+                    if (dbg.__bvr[s] == want && (dbg.__bcr[s] & SKY_BCR_EN)) continue;
+                    /* 该槽正处在“断点命中→单步越过”的临时禁用态：先不动它 */
+                    if (dbg.__bvr[s] == want && dbg.__bcr[s] != 0 && !(dbg.__bcr[s] & SKY_BCR_EN)) continue;
+                    need = 1;
+                    break;
+                } else if (dbg.__bcr[s] != 0 || dbg.__bvr[s] != 0) {
+                    need = 1;
+                    break;
+                }
+            }
+        }
+        if (!need) { ok++; port_dealloc(th); continue; }
+
         thread_suspend(th);
-        if (arm_thread_debug(th, env->site_addr, bcr, slot)) ok++;
-        else fail++;
+        dcnt = ARM_DEBUG_STATE64_COUNT;
+        if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dcnt) == KERN_SUCCESS) {
+            for (int s = 0; s < SKY_HW_SLOTS; s++) {
+                if (sites[s]) {
+                    dbg.__bvr[s] = sites[s];
+                    dbg.__bcr[s] = bcr;
+                } else {
+                    dbg.__bvr[s] = 0;
+                    dbg.__bcr[s] = 0;
+                }
+            }
+            if (force) dbg.__mdscr_el1 &= ~SKY_MDSCR_SS;
+            if (thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg,
+                                 ARM_DEBUG_STATE64_COUNT) == KERN_SUCCESS) ok++;
+            else fail++;
+        } else {
+            fail++;
+        }
         thread_resume(th);
         port_dealloc(th);
     }
@@ -316,35 +383,408 @@ int sky_hwbrk_arm_all(SkyHookEnv *env)
                   (vm_size_t)(count * sizeof(thread_t)));
     env->state->armed_threads = ok;
     env->state->arm_fails += fail;
-    if (ok) env->state->armed = 1;
-    return ok > 0;
+    return (int)ok;
 }
 
-static void clear_debug_all(int slot)
+/* 切到单站点模式（显式 SITE_RVA / 探测锁定后）；site=0 表示全部摘除 */
+static void apply_single_site(SkyHookEnv *env, uint64_t site)
 {
-    thread_t *threads = NULL;
-    mach_msg_type_number_t count = 0;
-    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS || !threads) return;
-    for (mach_msg_type_number_t i = 0; i < count; i++) {
-        thread_t th = threads[i];
-        uint64_t tid = tid_of_port(th);
-        if (is_own_thread(tid, th)) { port_dealloc(th); continue; }
-        thread_suspend(th);
-        arm_debug_state64_t dbg;
-        mach_msg_type_number_t cnt = ARM_DEBUG_STATE64_COUNT;
-        if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &cnt) == KERN_SUCCESS) {
-            dbg.__bcr[slot] = 0;
-            dbg.__bvr[slot] = 0;
-            thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
-        }
-        thread_resume(th);
-        port_dealloc(th);
-    }
-    vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)threads,
-                  (vm_size_t)(count * sizeof(thread_t)));
+    int slot = env->cfg->brk_slot;
+    if (slot < 0 || slot >= SKY_HW_SLOTS) slot = 0;
+    g_probe_transition = 1;
+    __sync_synchronize();
+    for (int i = 0; i < SKY_HW_SLOTS; i++) __atomic_store_n(&g_slot_site[i], 0, __ATOMIC_RELEASE);
+    if (site) __atomic_store_n(&g_slot_site[slot], site, __ATOMIC_RELEASE);
+    env->site_addr = site;
+    uint64_t sites[SKY_HW_SLOTS];
+    memset(sites, 0, sizeof(sites));
+    sites[slot] = site;
+    apply_slots_all(env, sites, 1);   /* 一次遍历直接重写为单站点 */
+    env->state->armed = site ? 1 : 0;
+    usleep(12000);
+    g_probe_transition = 0;
 }
 
-/* 异常服务线程：接收 Mach 异常消息，调用纯核心，构造 MIG 回复 */
+/* ============================================================== 自动探测矩阵 setter 站点 */
+
+static int image_text_range(uint64_t base, uint64_t *addr_out, uint64_t *size_out)
+{
+    if (!base) return 0;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)(uintptr_t)base;
+    if (mh->magic != MH_MAGIC_64) return 0;
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+            if (strcmp(sg->segname, "__TEXT") == 0) {
+                const struct section_64 *sec = (const struct section_64 *)(sg + 1);
+                for (uint32_t k = 0; k < sg->nsects; k++, sec++) {
+                    if (strcmp(sec->sectname, "__text") == 0) {
+                        *addr_out = (uint64_t)sec->addr;
+                        *size_out = sec->size;
+                        return *size_out >= 16;
+                    }
+                }
+            }
+        }
+        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+    return 0;
+}
+
+static uint32_t ins_fld(uint32_t w, int lo, int width) { return (w >> lo) & ((1u << width) - 1u); }
+static int ins_imm7s(uint32_t w) { int v = (int)ins_fld(w, 15, 7); return v >= 64 ? v - 128 : v; }
+
+/* ldp qA, qA+1, [x1, #imm]（64-bit SIMD 对） */
+static int is_ldp_q_x1(uint32_t w, int *imm_out)
+{
+    if ((w & 0xFFC00000u) != 0xAD400000u) return 0;
+    if (ins_fld(w, 5, 5) != 1) return 0;
+    int rt = (int)ins_fld(w, 0, 5), rt2 = (int)ins_fld(w, 10, 5);
+    if ((rt & 1) || rt2 != rt + 1) return 0;
+    if (imm_out) *imm_out = ins_imm7s(w) * 16;
+    return 1;
+}
+
+/* stp qA, qA+1, [x0, #imm] */
+static int is_stp_q_x0(uint32_t w, int *imm_out)
+{
+    if ((w & 0xFFC00000u) != 0xAD000000u) return 0;
+    if (ins_fld(w, 5, 5) != 0) return 0;
+    int rt = (int)ins_fld(w, 0, 5), rt2 = (int)ins_fld(w, 10, 5);
+    if ((rt & 1) || rt2 != rt + 1) return 0;
+    if (imm_out) *imm_out = ins_imm7s(w) * 16;
+    return 1;
+}
+
+/* 校验某个站点地址是否仍是 4 条指令的 setter 序列（游戏更新后旧 SITE_RVA 会失效） */
+static int site_looks_valid(uint64_t site)
+{
+    if (!site) return 0;
+    uint32_t w[4];
+    if (!ios_mem_read((uintptr_t)site, w, sizeof(w))) return 0;
+    int i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+    if (!is_ldp_q_x1(w[0], &i0) || i0 != 0) return 0;
+    if (!is_ldp_q_x1(w[1], &i1) || i1 != 32) return 0;
+    if (!is_stp_q_x0(w[2], &i2) || !is_stp_q_x0(w[3], &i3)) return 0;
+    return (i2 == 80 && i3 == 48) || (i2 == 48 && i3 == 80);
+}
+
+/*
+ * 在 __TEXT,__text 扫描“世界矩阵 setter 克隆”指令序列：
+ *   ldp q0,q1,[x1] ; ldp q2,q3,[x1,#0x20] ; stp ...,[x0,#0x50] ; stp ...,[x0,#0x30]
+ * 站点取第一条 ldp 地址（此时 x0=对象B、x1=4x4 矩阵指针）。
+ * 该形态在 Sky-iOS-Gold 中对应 24 个虚拟 setter 克隆，无需硬编码 RVA，版本更新也可重新扫描。
+ */
+static int probe_scan_sites(SkyHookEnv *env, uint64_t text_addr, uint64_t text_size)
+{
+    uint8_t buf[65536 + 16];
+    uint64_t off = 0;
+    while (off + 16 <= text_size) {
+        uint64_t take = text_size - off;
+        if (take > 65536) take = 65536;
+        uint64_t rd = take + 16;
+        if (off + rd > text_size) rd = text_size - off;
+        mach_msg_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(text_addr + off),
+                              (mach_msg_size_t)rd, (vm_address_t)(uintptr_t)buf, &got) != KERN_SUCCESS ||
+            got < (mach_msg_size_t)rd) {
+            off += take;
+            continue;
+        }
+        for (uint64_t i = 0; i + 16 <= take; i += 4) {
+            uint32_t w0, w1;
+            memcpy(&w0, buf + i, 4);
+            memcpy(&w1, buf + i + 4, 4);
+            int imm0 = 0, imm1 = 0;
+            if (!is_ldp_q_x1(w0, &imm0) || imm0 != 0) continue;
+            if (!is_ldp_q_x1(w1, &imm1) || imm1 != 32) continue;
+            int hit = 0;
+            for (uint64_t j = i + 8; j + 8 <= i + 28 && j + 8 <= take; j += 4) {
+                uint32_t wa, wb;
+                int ia = 0, ib = 0;
+                memcpy(&wa, buf + j, 4);
+                memcpy(&wb, buf + j + 4, 4);
+                if (is_stp_q_x0(wa, &ia) && is_stp_q_x0(wb, &ib) &&
+                    ((ia == 80 && ib == 48) || (ia == 48 && ib == 80))) {
+                    hit = 1;
+                    break;
+                }
+            }
+            if (!hit) continue;
+            if (g_cand_n < SKY_PROBE_MAX) {
+                SkyProbeCand *c = &g_cand[g_cand_n];
+                memset(c, 0, sizeof(*c));
+                c->site = text_addr + off + i;
+                c->rva = c->site - env->image_base;
+                __sync_synchronize();
+                g_cand_n++;
+            }
+            i += 12;
+            if (g_cand_n >= SKY_PROBE_MAX) return g_cand_n;
+        }
+        off += take;
+    }
+    return g_cand_n;
+}
+
+static int name_char_ok(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+/* 在内存缓冲中查找 "Prop_..." 内联名称（NUL 结尾） */
+static int find_prop_name(const char *buf, size_t len, uint32_t *off_out, char *name, size_t nsz)
+{
+    if (len < 10) return 0;
+    for (size_t i = 0; i + 8 < len; i++) {
+        if (buf[i] != 'P' || buf[i + 1] != 'r' || buf[i + 2] != 'o' ||
+            buf[i + 3] != 'p' || buf[i + 4] != '_') continue;
+        size_t j = i + 5;
+        size_t lim = i + 63;
+        if (lim >= len) lim = len - 1;
+        while (j < lim && buf[j] && name_char_ok(buf[j])) j++;
+        if (j - i >= 8 && buf[j] == 0) {
+            size_t n = j - i;
+            if (n >= nsz) n = nsz - 1;
+            memcpy(name, buf + i, n);
+            name[n] = 0;
+            if (off_out) *off_out = (uint32_t)i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int str_contains_ci(const char *s, const char *needle)
+{
+    if (!s || !needle || !*needle) return 0;
+    size_t nl = strlen(needle);
+    for (const char *p = s; *p; p++) {
+        size_t i = 0;
+        while (i < nl) {
+            char a = p[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            i++;
+        }
+        if (i == nl) return 1;
+        if (p[i] == 0) break;
+    }
+    return 0;
+}
+
+/* 命中样本分析：读取 B 的 vtable、在 B / 其指针成员 Q 中寻找内联 "Prop_*" 名称 */
+static void probe_handle_hit(int slot, const SkyRegs *regs)
+{
+    if (slot < 0 || slot >= SKY_PROBE_SLOTS) return;
+    int ci = g_slot_cand[slot];
+    if (ci < 0 || ci >= SKY_PROBE_MAX || ci >= g_cand_n) return;
+    SkyProbeCand *c = &g_cand[ci];
+    c->hits++;
+    if (c->hits > 1500) { c->hot = 1; return; }
+    if (c->hits > 6) return;
+    if (c->have_prop && (c->prop_prio >= 2 || c->hits > 3)) return;
+
+    SkyHookEnv *env = g_env;
+    if (!env || !env->image_base) return;
+    uint64_t base = env->image_base, lim = base + 0x8000000ULL;
+    uint64_t B = regs->x[0], M = regs->x[1];
+    if (B <= 0x10000ULL || (B & 7)) return;
+
+    float m[16];
+    if (!ios_mem_read((uintptr_t)M, m, sizeof(m))) return;
+    for (int i = 0; i < 16; i++) {
+        if (!(m[i] > -1.0e7f && m[i] < 1.0e7f)) return;
+    }
+    uint64_t vt = 0;
+    if (!ios_mem_read((uintptr_t)B, &vt, 8)) return;
+    if (vt < base || vt >= lim) return;
+    c->b_vt_rva = vt - base;
+
+    char buf[1024];
+    size_t blen = sizeof(buf);
+    if (!ios_mem_read((uintptr_t)B, buf, blen)) {
+        blen = 256;
+        if (!ios_mem_read((uintptr_t)B, buf, blen)) return;
+    }
+    uint32_t noff = 0;
+    if (find_prop_name(buf, blen, &noff, c->name, sizeof(c->name))) {
+        c->q_off = 0;
+        c->q_vt_rva = 0;
+        c->name_off = noff;
+        c->have_prop = 1;
+    } else {
+        for (size_t uoff = 0x20; uoff + 8 <= blen; uoff += 8) {
+            uint64_t Q = 0;
+            memcpy(&Q, buf + uoff, 8);
+            if (Q < 0x100000ULL || Q == B) continue;
+            if (Q >= base && Q < lim) continue;
+            uint64_t qvt = 0;
+            if (!ios_mem_read((uintptr_t)Q, &qvt, 8)) continue;
+            if (qvt < base || qvt >= lim) continue;
+            char qbuf[768];
+            if (!ios_mem_read((uintptr_t)Q, qbuf, sizeof(qbuf))) continue;
+            uint32_t qnoff = 0;
+            if (find_prop_name(qbuf, sizeof(qbuf), &qnoff, c->name, sizeof(c->name))) {
+                c->q_off = (uint32_t)uoff;
+                c->q_vt_rva = qvt - base;
+                c->name_off = qnoff;
+                c->have_prop = 1;
+                break;
+            }
+        }
+    }
+    if (c->have_prop) {
+        if (str_contains_ci(c->name, "Cage")) c->prop_prio = 2;
+        else if (str_contains_ci(c->name, "Puzzle")) c->prop_prio = 1;
+        else c->prop_prio = 0;
+    }
+}
+
+static void probe_set_group(int base)
+{
+    for (int i = 0; i < SKY_HW_SLOTS; i++) __atomic_store_n(&g_slot_site[i], 0, __ATOMIC_RELEASE);
+    for (int s = 0; s < SKY_PROBE_SLOTS; s++) {
+        int ci = base + s;
+        if (ci >= 0 && ci < g_cand_n && !g_cand[ci].hot) {
+            g_slot_cand[s] = ci;
+            __atomic_store_n(&g_slot_site[s], g_cand[ci].site, __ATOMIC_RELEASE);
+        } else {
+            g_slot_cand[s] = -1;
+        }
+    }
+}
+
+static void probe_arm_current(SkyHookEnv *env, int force)
+{
+    uint64_t sites[SKY_HW_SLOTS];
+    memset(sites, 0, sizeof(sites));
+    for (int s = 0; s < SKY_PROBE_SLOTS; s++) sites[s] = g_slot_site[s];
+    apply_slots_all(env, sites, force);
+}
+
+static int probe_init(SkyHookEnv *env)
+{
+    if (g_probe_on || !env || !env->image_base) return 0;
+    memset(g_cand, 0, sizeof(g_cand));
+    g_cand_n = 0;
+    for (int i = 0; i < SKY_HW_SLOTS; i++) __atomic_store_n(&g_slot_site[i], 0, __ATOMIC_RELEASE);
+    for (int s = 0; s < SKY_PROBE_SLOTS; s++) g_slot_cand[s] = -1;
+    uint64_t ta = 0, ts = 0;
+    if (!image_text_range(env->image_base, &ta, &ts)) return 0;
+    probe_scan_sites(env, ta, ts);
+    if (g_cand_n <= 0) return 0;
+    g_probe_group = 0;
+    g_probe_cycles = 0;
+    probe_set_group(0);
+    g_probe_t0 = now_ms();
+    g_probe_win_t0 = g_probe_t0;
+    __sync_synchronize();
+    g_probe_on = 1;
+    probe_arm_current(env, 1);
+    env->state->armed = 1;
+    return 1;
+}
+
+static void probe_abort(SkyHookEnv *env)
+{
+    if (!g_probe_on) return;
+    g_probe_on = 0;
+    __sync_synchronize();
+    g_probe_transition = 1;
+    for (int i = 0; i < SKY_HW_SLOTS; i++) __atomic_store_n(&g_slot_site[i], 0, __ATOMIC_RELEASE);
+    for (int s = 0; s < SKY_PROBE_SLOTS; s++) g_slot_cand[s] = -1;
+    uint64_t zero[SKY_HW_SLOTS];
+    memset(zero, 0, sizeof(zero));
+    apply_slots_all(env, zero, 1);
+    if (env->state) env->state->armed = 0;
+    usleep(12000);
+    g_probe_transition = 0;
+}
+
+static void probe_rotate(SkyHookEnv *env)
+{
+    int n = g_cand_n;
+    if (n <= 0) return;
+    int next = g_probe_group + SKY_PROBE_SLOTS;
+    if (next >= n) { next = 0; g_probe_cycles++; }
+    g_probe_transition = 1;
+    __sync_synchronize();
+    probe_set_group(next);
+    probe_arm_current(env, 1);   /* 一次遍历直接改写为下一组 */
+    g_probe_group = next;
+    g_probe_win_t0 = now_ms();
+    usleep(12000);
+    g_probe_transition = 0;
+}
+
+/* 锁定候选：把观测到的站点/vtable/偏移写进内存 cfg，并切换到单站点变换模式 */
+static void probe_lock(SkyHookEnv *env, int idx)
+{
+    if (idx < 0 || idx >= g_cand_n) return;
+    SkyProbeCand *c = &g_cand[idx];
+    SkyCfg *cfg = env->cfg;
+    g_probe_on = 0;
+    __sync_synchronize();
+    g_probe_transition = 1;
+
+    if (c->b_vt_rva) cfg->cage_b_vt_rva = c->b_vt_rva;
+    if (c->q_vt_rva) cfg->cage_q_vt_rva = c->q_vt_rva;
+    if (c->q_off) cfg->q_off = c->q_off;
+    if (c->name_off) cfg->q_name_off = c->name_off;
+    cfg->site_rva = c->rva;
+
+    g_probe_locked = 1;
+    env->site_addr = c->site;
+    int slot = cfg->brk_slot;
+    if (slot < 0 || slot >= SKY_HW_SLOTS) slot = 0;
+    for (int i = 0; i < SKY_HW_SLOTS; i++) __atomic_store_n(&g_slot_site[i], 0, __ATOMIC_RELEASE);
+    for (int s = 0; s < SKY_PROBE_SLOTS; s++) g_slot_cand[s] = -1;
+    __atomic_store_n(&g_slot_site[slot], c->site, __ATOMIC_RELEASE);
+    uint64_t sites[SKY_HW_SLOTS];
+    memset(sites, 0, sizeof(sites));
+    sites[slot] = c->site;
+    apply_slots_all(env, sites, 1);
+    env->state->armed = 1;
+    usleep(12000);
+    g_probe_transition = 0;
+    write_state(env);
+}
+
+static void probe_tick(SkyHookEnv *env)
+{
+    if (!g_probe_on) return;
+    int best = -1, prio = -1;
+    for (int i = 0; i < g_cand_n; i++) {
+        if (g_cand[i].have_prop && g_cand[i].prop_prio > prio) {
+            prio = g_cand[i].prop_prio;
+            best = i;
+        }
+    }
+    /* 没抓到带 Cage/Puzzle 的名字时，完整轮询一轮后接受任意 Prop_* 命中 */
+    if (best < 0 && g_probe_cycles >= 1) {
+        for (int i = 0; i < g_cand_n; i++) {
+            if (g_cand[i].have_prop) { best = i; break; }
+        }
+    }
+    if (best >= 0) { probe_lock(env, best); return; }
+    if (now_ms() - g_probe_t0 > SKY_PROBE_TIMEOUT_MS) {
+        probe_abort(env);
+        return;
+    }
+    if (now_ms() - g_probe_win_t0 >= SKY_PROBE_WIN_MS) {
+        probe_rotate(env);
+    } else {
+        probe_arm_current(env, 0);   /* 给新线程补装当前组槽位 */
+    }
+}
+
+/* ============================================================== Mach 异常服务线程 */
+
 static void *exc_server_thread(void *arg)
 {
     (void)arg;
@@ -356,7 +796,7 @@ static void *exc_server_thread(void *arg)
         kern_return_t kr = mach_msg(&req.head, MACH_RCV_MSG, 0, (mach_msg_size_t)sizeof(req),
                                     g_exc_port, 0, MACH_PORT_NULL);
         if (kr != MACH_MSG_SUCCESS) {
-            usleep(10000);
+            usleep(5000);
             continue;
         }
         SkyHookEnv *env = g_env;
@@ -380,9 +820,8 @@ static void *exc_server_thread(void *arg)
 
         arm_thread_state64_t s64;
         mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
-        int have_state = (th != MACH_PORT_NULL) &&
-            thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&s64, &cnt) == KERN_SUCCESS;
-        if (!have_state) {
+        if (th == MACH_PORT_NULL ||
+            thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&s64, &cnt) != KERN_SUCCESS) {
             send_exc_reply(&req, KERN_FAILURE);
             port_dealloc(th);
             port_dealloc(task_port);
@@ -394,49 +833,58 @@ static void *exc_server_thread(void *arg)
         regs.thread_port = req.thread.name;
         regs.exception = req.exception;
 
-        uint64_t site = env->site_addr;
-        int slot = env->cfg->brk_slot;
         uint64_t tid = tid_of_port(th);
         uint64_t key = tid ? tid : (uint64_t)req.thread.name;
 
-        if (key && step_take(key)) {
-            /* 单步越过原指令完成：重新武装 BCR.EN，清 MDSCR.SS */
+        int slot = -1;
+        for (int i = 0; i < SKY_HW_SLOTS; i++) {
+            uint64_t ss = __atomic_load_n(&g_slot_site[i], __ATOMIC_ACQUIRE);
+            if (ss && ss == regs.pc) { slot = i; break; }
+        }
+        if (slot >= 0) {
+            (void)step_take(key, NULL, NULL);   /* 清掉该线程可能残留的旧单步标记 */
+            if (g_probe_on) {
+                probe_handle_hit(slot, &regs);
+            } else if (env->site_addr && regs.pc == env->site_addr) {
+                int reason = 0;
+                sky_handle_breakpoint(env, &regs, &reason);
+            }
+            /* 临时禁用命中槽 + 置硬件单步，让原指令执行一次后回到本服务 */
             arm_debug_state64_t dbg;
             mach_msg_type_number_t dcnt = ARM_DEBUG_STATE64_COUNT;
             if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dcnt) == KERN_SUCCESS) {
-                dbg.__bvr[slot] = site;
-                dbg.__bcr[slot] = env->cfg->bcr_value;
-                dbg.__mdscr_el1 &= ~SKY_MDSCR_SS;
+                dbg.__bcr[slot] &= ~SKY_BCR_EN;
+                dbg.__mdscr_el1 |= SKY_MDSCR_SS;
                 thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
             }
-            env->state->exc_stepover++;
+            step_mark(key, regs.pc, slot);
             send_exc_reply(&req, KERN_SUCCESS);
-            port_dealloc(th);
-            port_dealloc(task_port);
-            continue;
+        } else {
+            uint64_t step_site = 0;
+            int step_slot = -1;
+            if (step_take(key, &step_site, &step_slot)) {
+                /* 单步越过原指令完成：清 MDSCR.SS，槽位仍属于该站点则重新武装 */
+                arm_debug_state64_t dbg;
+                mach_msg_type_number_t dcnt = ARM_DEBUG_STATE64_COUNT;
+                if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dcnt) == KERN_SUCCESS) {
+                    dbg.__mdscr_el1 &= ~SKY_MDSCR_SS;
+                    if (step_slot >= 0 && step_slot < SKY_HW_SLOTS && step_site &&
+                        __atomic_load_n(&g_slot_site[step_slot], __ATOMIC_ACQUIRE) == step_site) {
+                        dbg.__bvr[step_slot] = step_site;
+                        dbg.__bcr[step_slot] = env->cfg->bcr_value;
+                    }
+                    thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
+                }
+                env->state->exc_stepover++;
+                send_exc_reply(&req, KERN_SUCCESS);
+            } else if (g_probe_transition) {
+                /* 探测组切换期间的滞留异常：忽略放行，避免误报未处理异常 */
+                send_exc_reply(&req, KERN_SUCCESS);
+            } else {
+                env->state->exc_unhandled++;
+                send_exc_reply(&req, KERN_FAILURE);
+            }
         }
-        if (site == 0 || regs.pc != site) {
-            /* 非本站断点（BRK 指令 / 调试器）-> 交还系统 */
-            env->state->exc_unhandled++;
-            send_exc_reply(&req, KERN_FAILURE);
-            port_dealloc(th);
-            port_dealloc(task_port);
-            continue;
-        }
-
-        int reason = 0;
-        sky_handle_breakpoint(env, &regs, &reason);
-
-        /* 关键：临时禁用当前线程该断点 + 置硬件单步，让原指令执行一次后回到本服务重新武装 */
-        arm_debug_state64_t dbg;
-        mach_msg_type_number_t dcnt = ARM_DEBUG_STATE64_COUNT;
-        if (thread_get_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, &dcnt) == KERN_SUCCESS) {
-            dbg.__bcr[slot] &= ~SKY_BCR_EN;
-            dbg.__mdscr_el1 |= SKY_MDSCR_SS;
-            thread_set_state(th, ARM_DEBUG_STATE64, (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
-        }
-        step_mark(key, site);
-        send_exc_reply(&req, KERN_SUCCESS);
         port_dealloc(th);
         port_dealloc(task_port);
     }
@@ -479,7 +927,8 @@ static int ensure_exc_port(void)
     return 1;
 }
 
-/* 从 __TEXT 段解析指定长度，供模式扫描使用 */
+/* ============================================================== 显式站点解析（SITE_RVA / PATTERN） */
+
 static int parse_hex_nibble(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -540,50 +989,65 @@ static uint64_t scan_pattern(uint64_t base, uint64_t len, const uint8_t *pat,
     return 0;
 }
 
+static uint64_t mh_text_vmsize(const struct mach_header_64 *mh)
+{
+    if (!mh || mh->magic != MH_MAGIC_64) return 0;
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    for (uint32_t j = 0; j < mh->ncmds; j++) {
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+            if (strcmp(sg->segname, "__TEXT") == 0) return sg->vmsize;
+        }
+        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+    return 0;
+}
+
 uint64_t sky_resolve_site(const SkyCfg *cfg, uint64_t *image_base_out)
 {
     uint32_t n = _dyld_image_count();
-    const struct mach_header_64 *target = NULL;
-    uint64_t base = 0, text_size = 0;
+    uint64_t exact = 0, gold = 0, prefix = 0, biggest = 0, biggest_sz = 0;
     for (uint32_t i = 0; i < n; i++) {
         const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
         const char *nm = _dyld_get_image_name(i);
         if (!mh || mh->magic != MH_MAGIC_64) continue;
-        int match = 0;
-        if (cfg->image_name[0] == 0) match = (mh->filetype == MH_EXECUTE);
-        else {
-            const char *bn = nm ? strrchr(nm, '/') : NULL;
-            bn = bn ? bn + 1 : nm;
-            match = (bn && strcmp(bn, cfg->image_name) == 0);
+        const char *bn = nm ? strrchr(nm, '/') : NULL;
+        bn = bn ? bn + 1 : nm;
+        uint64_t base = (uint64_t)(uintptr_t)mh;
+        uint64_t tsz = mh_text_vmsize(mh);
+        if (bn && strcmp(bn, "Sky-iOS-Gold") == 0) gold = base;
+        if (bn && (strcmp(bn, "Sky") == 0 || strncmp(bn, "Sky-iOS", 7) == 0)) prefix = base;
+        if (tsz > biggest_sz) { biggest_sz = tsz; biggest = base; }
+        if (cfg->image_name[0] == 0) {
+            if (mh->filetype == MH_EXECUTE) { exact = base; break; }
+        } else if (bn && strcmp(bn, cfg->image_name) == 0) {
+            exact = base;
+            break;
         }
-        if (!match) continue;
-        base = (uint64_t)(uintptr_t)mh;
-        /* 找 __TEXT 段大小 */
-        const struct load_command *lc = (const struct load_command *)(mh + 1);
-        for (uint32_t j = 0; j < mh->ncmds; j++) {
-            if (lc->cmdsize < 8) break;
-            if (lc->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
-                if (strcmp(sg->segname, "__TEXT") == 0) text_size = sg->vmsize;
-            }
-            lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
-        }
-        target = mh;
-        break;
+    }
+    uint64_t base = exact;
+    if (!base && cfg->auto_site) {
+        /* 兼容旧 cfg（IMAGE_NAME=Sky / 留空）与 LiveContainer 改名后的 Sky-iOS-Gold */
+        if (gold) base = gold;
+        else if (prefix) base = prefix;
+        else if (biggest && biggest_sz >= 0x1800000ULL) base = biggest;   /* >24MB __TEXT 的最大镜像 */
     }
     if (image_base_out) *image_base_out = base;
-    if (!target) return 0;
+    if (!base) return 0;
 
     if (cfg->pattern[0]) {
         uint8_t pat[256], mask[256];
         int plen = parse_pattern(cfg->pattern, pat, mask, 256);
         if (plen <= 0) return 0;
-        return scan_pattern(base, text_size ? text_size : 0x400000, pat, mask, plen);
+        uint64_t tsz = mh_text_vmsize((const struct mach_header_64 *)(uintptr_t)base);
+        return scan_pattern(base, tsz ? tsz : 0x400000, pat, mask, plen);
     }
     return cfg->site_rva ? (base + cfg->site_rva) : 0;
 }
 
-/* 看门狗线程：新线程补装断点 + 配置热重载 + 停止文件检测 + state 输出 */
+/* ============================================================== 看门狗 / 状态输出 */
+
 static void write_state(SkyHookEnv *env)
 {
     if (!env->cfg->state_path[0]) return;
@@ -607,10 +1071,28 @@ static void write_state(SkyHookEnv *env)
     fprintf(fp, "enabled=%d scale=%.3f (%.3f,%.3f,%.3f) yaw=%.2f pitch=%.2f roll=%.2f dx=%.3f dy=%.3f dz=%.3f filter='%s'\n",
             c->enabled, c->scale, c->sx, c->sy, c->sz, c->yaw, c->pitch, c->roll,
             c->dx, c->dy, c->dz, c->filter);
-    fprintf(fp, "act=%s bind_idx=%d binds=%llu objB=%016llX anti_detect=%d rej='%s'\n",
+    fprintf(fp, "act=%s bind_idx=%d binds=%llu objB=%016llX anti_detect=%d auto_site=%d rej='%s'\n",
             sky_act_name(c->act), c->bind_idx, (unsigned long long)s->binds,
-            (unsigned long long)s->objB, c->anti_detect, c->rej);
-    fprintf(fp, "exc_port=%d\n", (int)g_exc_ready);
+            (unsigned long long)s->objB, c->anti_detect, c->auto_site, c->rej);
+    fprintf(fp, "exc_port=%d vt_rva=%llX q_vt_rva=%llX q_off=%llX q_name_off=%llX\n",
+            (int)g_exc_ready, (unsigned long long)c->cage_b_vt_rva,
+            (unsigned long long)c->cage_q_vt_rva,
+            (unsigned long long)c->q_off, (unsigned long long)c->q_name_off);
+    fprintf(fp, "auto=on:%d locked:%d group:%d cycles:%d cands:%d\n",
+            (int)g_probe_on, (int)g_probe_locked, (int)g_probe_group,
+            (int)g_probe_cycles, (int)g_cand_n);
+    int printed = 0;
+    for (int i = 0; i < g_cand_n && i < SKY_PROBE_MAX; i++) {
+        const SkyProbeCand *pc = &g_cand[i];
+        if (pc->hits || pc->have_prop) {
+            fprintf(fp, "cand%d rva=%06llX hits=%llu vt=%llX qvt=%llX qoff=%llX noff=%llX prop=%d prio=%d name='%s'\n",
+                    i, (unsigned long long)pc->rva, (unsigned long long)pc->hits,
+                    (unsigned long long)pc->b_vt_rva, (unsigned long long)pc->q_vt_rva,
+                    (unsigned long long)pc->q_off, (unsigned long long)pc->name_off,
+                    pc->have_prop, pc->prop_prio, pc->name);
+            if (++printed >= 10) break;
+        }
+    }
     fprintf(fp, "ui='%s'\n", sky_ui_diag());
     fflush(fp);
     fclose(fp);
@@ -624,46 +1106,84 @@ static void *watchdog_thread(void *arg)
     uint64_t last_state = 0;
     char stop_path[560];
     snprintf(stop_path, sizeof(stop_path), "%s", env->cfg->state_path);
-    /* state_path 形如 .../placehook_state.txt -> stop 文件 .../placehook_stop.txt */
     char *p = strstr(stop_path, "placehook_state.txt");
     if (p) memcpy(p, "placehook_stop.txt", 18);
 
     while (!env->state->stopping && !g_stop_flag) {
         env->state->uptime_ms = now_ms() - g_start_ms;
-        /* 停止文件（用 access 判断存在，避免手写 struct stat 造成栈溢出） */
         if (access(stop_path, 0) == 0) {
             sky_hwbrk_stop();
             break;
         }
-        /* 热重载配置 ~0.5s */
-        uint64_t old_site = env->site_addr;
         if (sky_cfg_reload_if_changed(env->cfg, &gen)) {
             env->state->cfg_gen = gen;
             uint64_t ib = 0;
             uint64_t new_site = sky_resolve_site(env->cfg, &ib);
-            env->site_addr = new_site;
-            if (new_site) env->image_base = ib;
-        }
-        if (env->site_addr != old_site) {
-            if (old_site) clear_debug_all(env->cfg->brk_slot);
-            if (env->site_addr) {
-                /* 首次得到有效站点：懒注册异常端口（默认 SITE_RVA=0 时完全不注册） */
-                if (ensure_exc_port() && env->cfg->anti_detect) sky_rebind_exception_ports(1);
+            if (new_site && !site_looks_valid(new_site) && env->cfg->auto_site) {
+                new_site = 0;   /* 旧 RVA 已失效（游戏更新）→ 回退自动探测 */
+            }
+            if (ib) env->image_base = ib;
+            if (new_site) {
+                if (new_site != env->site_addr || g_probe_on) {
+                    if (g_probe_on) probe_abort(env);
+                    if (ensure_exc_port()) {
+                        if (env->cfg->anti_detect) sky_rebind_exception_ports(1);
+                        apply_single_site(env, new_site);
+                    }
+                }
+            } else if (g_probe_on) {
+                /* 探测进行中：不因配置重载而打断 */
+            } else {
+                if (env->site_addr) apply_single_site(env, 0);
+                if (env->cfg->auto_site && env->image_base && ensure_exc_port()) {
+                    probe_init(env);
+                }
             }
         }
-        /* 新线程补装硬件断点 */
-        if (env->site_addr && g_exc_ready) {
-            sky_hwbrk_arm_all(env);
+
+        if (g_probe_on) {
+            probe_tick(env);
+        } else if (env->site_addr && g_exc_ready) {
+            /* 单站点模式：给新线程补装断点 */
+            int slot = env->cfg->brk_slot;
+            if (slot < 0 || slot >= SKY_HW_SLOTS) slot = 0;
+            if (__atomic_load_n(&g_slot_site[slot], __ATOMIC_ACQUIRE) != env->site_addr) {
+                apply_single_site(env, env->site_addr);
+            } else {
+                uint64_t sites[SKY_HW_SLOTS];
+                memset(sites, 0, sizeof(sites));
+                sites[slot] = env->site_addr;
+                apply_slots_all(env, sites, 0);
+            }
         }
+
         uint64_t t = now_ms();
         if (t - last_state >= 500) {
             write_state(env);
             last_state = t;
         }
-        usleep(300000);   /* 300ms */
+        usleep(300000);
     }
     write_state(env);
     return NULL;
+}
+
+int sky_hwbrk_arm_all(SkyHookEnv *env)
+{
+    if (!env || !env->cfg || !env->state) return 0;
+    if (g_probe_on || !env->site_addr) return 0;
+    int slot = env->cfg->brk_slot;
+    if (slot < 0 || slot >= SKY_HW_SLOTS) slot = 0;
+    if (__atomic_load_n(&g_slot_site[slot], __ATOMIC_ACQUIRE) != env->site_addr) {
+        apply_single_site(env, env->site_addr);
+        return 1;
+    }
+    uint64_t sites[SKY_HW_SLOTS];
+    memset(sites, 0, sizeof(sites));
+    sites[slot] = env->site_addr;
+    int ok = apply_slots_all(env, sites, 0);
+    if (ok > 0) env->state->armed = 1;
+    return ok > 0;
 }
 
 int sky_hwbrk_start(SkyHookEnv *env)
@@ -673,15 +1193,27 @@ int sky_hwbrk_start(SkyHookEnv *env)
     g_env = env;
     g_start_ms = now_ms();
     g_stop_flag = 0;
+    g_probe_on = 0;
+    g_probe_locked = 0;
+    g_probe_transition = 0;
     memset(g_step, 0, sizeof(g_step));
+    memset(g_slot_site, 0, sizeof(g_slot_site));
+    for (int s = 0; s < SKY_PROBE_SLOTS; s++) g_slot_cand[s] = -1;
 
     env->mem_read = ios_mem_read;
     env->mem_write = ios_mem_write;
     env->site_addr = sky_resolve_site(env->cfg, &env->image_base);
 
-    /* 默认 SITE_RVA=0：不注册 Mach 异常端口、不触碰任何线程，仅启动配置热重载看门狗 */
+    if (env->site_addr && env->cfg->auto_site && !site_looks_valid(env->site_addr)) {
+        env->site_addr = 0;   /* 显式 SITE_RVA 与当前二进制不符 → 自动探测 */
+    }
     if (env->site_addr) {
-        if (ensure_exc_port() && env->cfg->anti_detect) sky_rebind_exception_ports(1);
+        if (ensure_exc_port()) {
+            if (env->cfg->anti_detect) sky_rebind_exception_ports(1);
+            apply_single_site(env, env->site_addr);
+        }
+    } else if (env->cfg->auto_site && env->image_base) {
+        if (ensure_exc_port()) probe_init(env);
     }
 
     if (pthread_create(&g_watch_thread, NULL, watchdog_thread, env) != 0) return 0;
@@ -695,7 +1227,18 @@ void sky_hwbrk_stop(void)
     g_stop_flag = 1;
     if (!env) return;
     env->state->stopping = 1;
-    if (env->site_addr) clear_debug_all(env->cfg->brk_slot);
+    if (g_probe_on) {
+        probe_abort(env);
+    } else {
+        g_probe_transition = 1;
+        __sync_synchronize();
+        for (int i = 0; i < SKY_HW_SLOTS; i++) __atomic_store_n(&g_slot_site[i], 0, __ATOMIC_RELEASE);
+        uint64_t zero[SKY_HW_SLOTS];
+        memset(zero, 0, sizeof(zero));
+        apply_slots_all(env, zero, 1);
+        usleep(12000);
+        g_probe_transition = 0;
+    }
     if (g_exc_ready) {
         task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT,
                                  MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);

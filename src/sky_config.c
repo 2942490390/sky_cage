@@ -77,8 +77,8 @@ void sky_cfg_init(SkyCfg *c)
     c->fc_speed = 0.5f;
 
     /* iOS 硬件断点默认定位参数（需按目标 App 版本在 cfg 中覆盖） */
-    strcpy(c->image_name, "Sky");
-    c->site_rva = 0;                 /* 必须配置 SITE_RVA 或 PATTERN 才会真正武装断点 */
+    strcpy(c->image_name, "Sky-iOS-Gold");  /* LiveContainer 下游戏主镜像名 */
+    c->site_rva = 0;                 /* 0 且 AUTO_SITE=1 时由运行期自动探测 setter 站点 */
     c->pattern[0] = 0;
     c->obj_reg = 0;                  /* x0 = 对象 base B */
     c->mtx_reg = 1;                  /* x1 = 世界 4x4 指针 */
@@ -92,6 +92,7 @@ void sky_cfg_init(SkyCfg *c)
     c->bcr_value = SKY_BCR_IOS_DEFAULT;
     /* 默认关闭 GOT 重绑定反检测：对 chained fixups/arm64e 镜像存在风险，需显式开启 */
     c->anti_detect = 0;
+    c->auto_site = 1;                /* 自动探测矩阵 setter 站点（SITE_RVA=0 时生效） */
     c->act_off_t = 0x60;
     c->q_local_off = 0x1D0;
 }
@@ -237,6 +238,7 @@ int sky_cfg_load(SkyCfg *c, const char *path, char *rej, size_t rejsz)
         else if K("BRK_SLOT")       c->brk_slot = iv;
         else if K("BCR_VALUE")      c->bcr_value = uv;
         else if K("ANTI_DETECT")    c->anti_detect = iv != 0;
+        else if K("AUTO_SITE")      c->auto_site = iv != 0;
 #undef K
     }
     fclose(fp);
@@ -271,8 +273,8 @@ int sky_cfg_save(const SkyCfg *c, const char *path)
     fprintf(fp, "Q_OFF=0x%llX\nQ_NAME_OFF=0x%llX\nCAGE_B_VT_RVA=0x%llX\nCAGE_Q_VT_RVA=0x%llX\n",
             (unsigned long long)c->q_off, (unsigned long long)c->q_name_off,
             (unsigned long long)c->cage_b_vt_rva, (unsigned long long)c->cage_q_vt_rva);
-    fprintf(fp, "BRK_SLOT=%d\nBCR_VALUE=0x%llX\nANTI_DETECT=%d\n",
-            c->brk_slot, (unsigned long long)c->bcr_value, c->anti_detect);
+    fprintf(fp, "BRK_SLOT=%d\nBCR_VALUE=0x%llX\nANTI_DETECT=%d\nAUTO_SITE=%d\n",
+            c->brk_slot, (unsigned long long)c->bcr_value, c->anti_detect, c->auto_site);
     fprintf(fp, "ENABLED=%d\nSCALE=%.4f\nSCALE_X=%.4f\nSCALE_Y=%.4f\nSCALE_Z=%.4f\n",
             c->enabled, c->scale, c->sx, c->sy, c->sz);
     fprintf(fp, "YAW=%.4f\nPITCH=%.4f\nROLL=%.4f\nDX=%.4f\nDY=%.4f\nDZ=%.4f\n",

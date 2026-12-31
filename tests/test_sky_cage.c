@@ -57,7 +57,7 @@ static void test_config(void)
     sky_cfg_init(&c);
     CHECK(c.enabled == 1 && NEAR(c.scale, 1.21f), "cfg default enabled/scale");
     CHECK(c.brk_slot == 0 && c.bcr_value == 0x1e5ULL, "cfg default BCR");
-    CHECK(strcmp(c.image_name, "Sky") == 0, "cfg default image name");
+    CHECK(strcmp(c.image_name, "Sky-iOS-Gold") == 0 && c.auto_site == 1, "cfg default image name/auto_site");
     CHECK(c.act == SKY_ACT_CYCLE && NEAR(c.aheight, -1.5f), "cfg default ACT");
 
     const char *path = "/tmp/sky_cage_test.cfg";

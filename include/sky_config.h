@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include "sky_mach.h"
 
-#define SKY_VER          "1.3.54-ios"
+#define SKY_VER          "1.3.55-ios"
 #define SKY_FRESH_TOL    0.05f
 #define SKY_BIND_MAX     32
 #define SKY_MAXLD        4096
@@ -44,8 +44,8 @@ typedef struct {
     int   log_apply;
 
     /* ---- iOS 硬件断点定位 / 上下文解析 ---- */
-    char     image_name[128];      /* 目标主镜像名，默认 "Sky"；空=任意 MH_EXECUTE */
-    uint64_t site_rva;             /* 矩阵写入入口指令的 RVA（相对 __TEXT vmaddr） */
+    char     image_name[128];      /* 目标主镜像名，默认 "Sky-iOS-Gold"；空=任意 MH_EXECUTE */
+    uint64_t site_rva;             /* 矩阵写入入口指令的 RVA（相对 __TEXT vmaddr）；0 且 AUTO_SITE=1 时自动探测 */
     char     pattern[256];         /* 可选字节模式："??" 通配，优先于 SITE_RVA */
     int      obj_reg;              /* 承载对象 base(B) 的寄存器 xN，默认 0 */
     int      mtx_reg;              /* 承载矩阵地址的寄存器 xN，默认 1 */
@@ -58,6 +58,7 @@ typedef struct {
     int      brk_slot;             /* 使用 BVR[n]/BCR[n]，默认 0 */
     uint64_t bcr_value;            /* 默认 0x1e5 */
     int      anti_detect;          /* 1=重绑定 task/thread_get_exception_ports */
+    int      auto_site;            /* 1=未配置 SITE_RVA 时自动扫描并探测矩阵 setter 站点（默认 1） */
 
     /* ---- 行为层（ACT / 绑定 / 校验 / 门控） ---- */
     int   act;

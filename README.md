@@ -1,6 +1,6 @@
 # sky_cage (iOS dylib)
 
-基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS 越狱环境 dylib 插件。
+基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS dylib 插件（当前版本 **v1.3.55-ios**，内置对 `Sky-iOS-Gold` 的自动站点探测，见 §5.3）。
 
 > **仅限学习与安全研究用途。** 请勿用于盈利、作弊或破坏其他玩家的游戏体验；使用产生的一切后果由使用者自负。本项目与上游作者及游戏厂商无隶属关系。
 
@@ -127,13 +127,13 @@ dylib 加载后在自身所在目录查找 `placehook.cfg`（找不到时回退 
 | `PATTERN` | 空 | 字节模式（如 `55 48 89 E5 ?? ??`），`??` 通配，命中后自动反推 `SITE_RVA`，优先于 `SITE_RVA` |
 | `OBJ_REG` / `MTX_REG` | `0` / `1` | 命中时承载对象 base(B) 与世界矩阵指针的 ARM64 寄存器 `xN`，**以实际反汇编为准** |
 | `MATRIX_MODE` / `MTX_OFF` | `0` / `0` | `0`=`x[MTX_REG]` 直接是 4×4 指针；`1`=`x[MTX_REG] + MTX_OFF` |
-| `Q_OFF` / `Q_NAME_OFF` | `0x128` / `0x70` | `B+Q_OFF -> Q`，`Q+Q_NAME_OFF` 为内联对象名（用于 `FILTER`） |
-| `CAGE_B_VT_RVA` / `CAGE_Q_VT_RVA` | `0x23EFF30` / `0x241B510` | 笼子类 vtable RVA 白名单（PC r63 参考值；iOS 版本需自行更新，置 0 可关闭白名单） |
+| `Q_OFF` / `Q_NAME_OFF` | `0x128` / `0x70` | `B+Q_OFF -> Q`，`Q+Q_NAME_OFF` 为内联对象名（用于 `FILTER`）；自动探测锁定后会按实测值覆盖 |
+| `CAGE_B_VT_RVA` / `CAGE_Q_VT_RVA` | PC r63 参考值 | 笼子类 B/Q vtable RVA 白名单；**对 `Sky-iOS-Gold` 不适用**，自动探测锁定后会替换为实测 vtable RVA（置 0 可关闭白名单） |
 | `ACT_OFF_T` / `Q_LOCAL_OFF` | `0x60` / `0x1D0` | 行为层写坐标的对象内偏移 |
 | `BRK_SLOT` / `BCR_VALUE` | `0` / `0x1e5` | 使用 `BVR[n]/BCR[n]`（0..15）；`0x1e5` 为 iOS 用户态已验证控制字（EL0 断点 + SS 语义），亦可用 `0x79` |
 | `ANTI_DETECT` | `0` | 重绑定主程序 `task_get_exception_ports` / `thread_get_exception_ports`，隐藏 `EXC_MASK_BREAKPOINT`。默认关闭；仅在经典绑定（无 chained fixups）且站点已配置时生效，详见 §5.2 / §7 |
 
-> 由于 iOS 游戏二进制与 PC r63 完全不同，上述 RVA / 寄存器 / 偏移必须由使用者对目标版本反汇编后填入；这是唯一无法从 PC 版直接照搬的部分。
+> iOS 游戏二进制与 PC r63 完全不同：PC 的 RVA / vtable 不能照搬。v1.3.55 起默认自动扫描并探测 `Sky-iOS-Gold` 的 setter 站点与对象布局（§5.3），通常无需手工填表；也可显式写入 `SITE_RVA` 关闭自动探测。
 
 ### 4.2 核心矩阵变换（与 PC 版一致）
 
@@ -161,7 +161,7 @@ dylib 加载后在自身所在目录查找 `placehook.cfg`（找不到时回退 
 |---|---|
 | `placehook.cfg` | 配置文件，保存即热重载 |
 | `placehook.log` | `LOG_APPLY` 次变换前后 3×3 + 平移行详录 |
-| `placehook_state.txt` | ~0.5s 刷新一次的状态快照（站点、武装线程数、命中/跳过计数、当前配置、拒绝原因等） |
+| `placehook_state.txt` | ~0.5s 刷新一次的状态快照（站点、武装线程数、命中/跳过计数、当前配置、拒绝原因等）；v1.3.55 增加 `auto=on:.. locked:.. group:.. cycles:.. cands:..`、`candN rva=.. hits=.. vt=.. qvt=.. qoff=.. noff=.. name='Prop_..'` 探测诊断行 |
 | `placehook_stop.txt` | 创建后安全摘除全部硬件断点与异常端口并停止 |
 
 ---
@@ -250,6 +250,26 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
 
 若仍崩溃，请查看设备崩溃日志（`/var/mobile/Library/Logs/CrashReporter/` 或 `idevicesyslog`）中 `Termination Reason` / `Exception Type` 与 `symbol not found` 行，并附同目录 `placehook_ui.txt`、`placehook_state.txt` 内容。
 
+### 5.3 Sky-iOS-Gold 适配与自动站点探测（v1.3.55）
+
+对目标任务主执行文件 `Sky-iOS-Gold`（76,932,960 B，SHA256 `1042377958ada5e92f1382d75d0a707c55e2117b823981ea328b9b810ca6e6a1`）的分析结论：
+
+- 该文件是 **LiveContainer 处理后的 `MH_DYLIB`**（非 `MH_EXECUTE`）：`LC_ID_DYLIB=Sky-iOS-Gold`、`LC_MAIN entryoff=0x1EF0A08`、额外依赖 `@loader_path/../../Tweaks/TweakLoader.dylib`、arm64 only、min iOS 15.0、`LC_DYLD_CHAINED_FIXUPS`、已解密（cryptid=0），导出符号仅 116 个（游戏逻辑已剥离符号，C++ 自研引擎 + FMOD，非 Unity/IL2CPP）；
+- **默认 PC 参数对不上**：`IMAGE_NAME=Sky` 与运行时 basename `Sky-iOS-Gold` 不符；`CAGE_B_VT_RVA=0x23EFF30` / `CAGE_Q_VT_RVA=0x241B510` 在该二进制中落在 `__TEXT,__text`（是函数代码，不是 vtable）；`SITE_RVA=0` 未配置；`Prop_PuzzleCage` 独立字符串不存在（仅有 `PlaceCage`、`Prop_PuzzleCageDoor`、`Prop_PuzzleCage_Collision`、`DoM2025_CageOpen`、`UiOutfitPropPuzzleCage`）；
+- **结构上能对上的部分**：扫描整个 `__TEXT,__text`（`0x3736F78` 字节）找到 **23 个**同构的“世界矩阵 setter 克隆”序列：
+  `ldp q0,q1,[x1] ; ldp q2,q3,[x1,#0x20] ; stp ...,[x0,#0x50] ; stp ...,[x0,#0x30]`（入口 `x0=B、x1=4×4 矩阵指针`，矩阵落在 `B+0x30`，与 PC `PLH_MTX_OFF=0x30` 一致）；其中 6 个克隆被 prop 类 vtable 引用。静态无法判断放置预览调用哪一个克隆，因此内置运行期自动探测：
+
+自动探测流程（默认 `SITE_RVA=0` 且 `AUTO_SITE=1`）：
+
+1. 启动后 `scan_text_sites` 扫描上述 4 指令模式得到候选表（本二进制为 23 个，**不硬编码地址**，游戏更新后自动重扫）；
+2. 用 6 个硬件断点槽（BVR0..5/BCR0..5）每 ~1.2s 轮换一组候选（共 4 组，约 5s 一轮），切换时单次遍历所有线程重写调试寄存器；单候选 2s 内命中超过 1500 次判定为 hot 并跳过（保护性能）；
+3. 每个候选前几次命中做只读采样：校验 `x1` 矩阵、`[x0]` 为镜像内 vtable，然后在对象 B（前 0x400 字节）及其指针成员 Q 中查找内联 `Prop_*` 名称；含 `Cage` 优先锁定，含 `Puzzle` 次之，否则完整轮询一轮后接受任意 `Prop_*`；
+4. 锁定后把观测值写入内存 `SkyCfg` 并切成单站点变换模式：`SITE_RVA`、`CAGE_B_VT_RVA=[B]-base`、`CAGE_Q_VT_RVA=[Q]-base`、`Q_OFF`、`Q_NAME_OFF`（若 `Prop_*` 名字直接内联在 B 中则 Q vtable 校验置 0 关闭）；
+5. 面板点「保存」会把自动探测到的参数写回 `placehook.cfg`，下次启动直接走显式站点；显式 `SITE_RVA` 若在新版本失效（4 指令校验失败）且 `AUTO_SITE=1` 也会自动回退探测；180s 未锁定则摘除全部探测槽并写状态；
+6. 兼容旧 cfg：`IMAGE_NAME` 为旧默认 `Sky` 或留空时，按 `Sky-iOS-Gold` → `Sky`/`Sky-iOS*` → 最大 `__TEXT` 镜像回退定位游戏镜像。
+
+使用方式：启动游戏（默认 `ENABLED=1`、`SCALE=1.21`），进入放置模式**拿起笼子并保持放置预览约 6 秒**（覆盖 4 组候选）。锁定后 `placehook_state.txt` 变为 `auto=on:0 locked:1`，并出现 `site=... vt_rva=... q_vt_rva=... q_name_off=...`；正在预览/放置的笼子随后按 `SCALE` 缩放。探测期间只读采样、不写矩阵；可在状态文件 `auto=` / `candN ...` 行查看每个候选命中与采样情况。
+
 ## 6. 测试与验证结果
 
 ```text
@@ -266,9 +286,10 @@ test_sky_cage: 46 passed, 0 failed
 
 $ make verify
 VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/签名页哈希均符合预期
-  arm64:  ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=60
-  arm64e: ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=60
-  # 60 个导入符号已对照 iPhoneOS 14.5 / 18.6 SDK tbd 全量核对，全部真实存在
+  arm64:  ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=61
+  arm64e: ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=61
+  # 61 个导入符号已对照 iPhoneOS 14.5 / 18.6 SDK tbd 全量核对，全部真实存在
+  # 用与固件完全相同的判定条件对 Sky-iOS-Gold 做 C 版扫描复验：命中 23 个 setter 候选站点
 ```
 
 受当前沙箱为 Linux 环境所限，**真机 ARM64 硬件断点异常闭环无法在宿主机执行**；核心矩阵/配置/命中处理逻辑已由 46 项单元测试覆盖，Mach-O 产物结构与 XNU ABI 已按 Apple 开源 XNU 源码逐项核对。真机首次使用建议按「高频已知函数装断点只计数 → 打印寄存器 → 只读矩阵 → 施加微小变换」顺序验证（与 DeepSeek 方案中的分阶段验证一致）。
@@ -277,9 +298,10 @@ VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/
 
 ## 7. 已知限制
 
-- **必须越狱 + 目标进程可写调试状态**：`ARM_DEBUG_STATE64` 与 Mach 异常端口在沙盒内受限；非越狱设备不可运行。
-- **版本相关偏移**：`SITE_RVA` / `PATTERN` / 寄存器号 / vtable RVA 必须针对目标 App 版本重新定位。
-- **硬件断点数量**：AArch64 提供 16 组 BVR/BCR，XNU 用户态通常开放前 6 组；本实现默认只用 `BRK_SLOT=0`。
+- **注入前提**：必须能把 dylib 加载进游戏进程（越狱，或 LiveContainer / TrollStore 等注入式环境）；`ARM_DEBUG_STATE64` 与 Mach 异常端口针对自身进程时一般无需额外 root。纯 App Store 原版进程受代码签名/Library Validation 限制，无法直接加载外部 dylib。
+- **版本相关偏移**：显式模式仍依赖 `SITE_RVA` / `PATTERN` / 寄存器号 / vtable RVA；v1.3.55 的自动探测会在版本更新后重扫 23 个 setter 候选并重新采样对象布局，但**依赖放置预览对象能读到 `Prop_*` 内联名**（`Cage/Puzzle` 优先）。若新版改了对象结构或取消预览对象，需要手动在 IDA 中重新定位 `SITE_RVA` 并填写 `CAGE_*`/`Q_*`（或发 `placehook_state.txt` 的 `auto=`/`candN` 诊断行以扩展探测规则）。
+- **自动探测使用方式与限制**：需在启动后 180 秒内进入放置模式并保持预览约 6 秒；命中过频（2 秒 >1500 次）的候选会被标记 hot 跳过；探测期间不写矩阵，锁定才生效。
+- **硬件断点数量**：AArch64 提供 16 组 BVR/BCR，XNU 用户态通常开放前 6 组；自动探测使用 BVR0..5 / BCR0..5 六槽，锁定后单站点使用 `BRK_SLOT`（默认 0）。
 - **arm64e PAC / 链式修复**：`ANTI_DETECT` 的符号重绑定仅支持经典绑定（无 `LC_DYLD_CHAINED_FIXUPS`）的主可执行文件，并跳过 `__auth_got`；现代 arm64e 进程会自动跳过该功能（返回 0，不影响核心功能）。默认 `ANTI_DETECT=0`。
 - **GUI 范围**：已提供悬浮球 + 核心变换参数面板；PC 版的 ImGui/Esp/快捷键菜单尚未逐项移植，高级行为层（ACT / LOCK / RIDE / ESP）仍通过 `placehook.cfg` 配置。
 
