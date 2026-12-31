@@ -107,6 +107,7 @@ typedef void    *pthread_t;
 #define EXCEPTION_DEFAULT            1
 #define EXCEPTION_STATE              2
 #define EXCEPTION_STATE_IDENTITY     3
+#define EXCEPTION_IDENTITY_PROTECTED 4
 #define THREAD_STATE_NONE            13
 #define MACH_EXCEPTION_CODES         0x80000000u
 
@@ -274,6 +275,8 @@ extern kern_return_t task_set_exception_ports(task_t, exception_mask_t, mach_por
 extern kern_return_t task_get_exception_ports(task_t, exception_mask_t, exception_mask_array_t,
                                               mach_msg_type_number_t *, exception_behavior_array_t,
                                               exception_flavor_array_t, mach_port_array_t);
+extern kern_return_t thread_set_exception_ports(thread_t, exception_mask_t, mach_port_t,
+                                                exception_behavior_t, thread_state_flavor_t);
 extern kern_return_t thread_get_exception_ports(thread_t, exception_mask_t, exception_mask_array_t,
                                                 mach_msg_type_number_t *, exception_behavior_array_t,
                                                 exception_flavor_array_t, mach_port_array_t);
@@ -353,6 +356,23 @@ typedef struct {
     uint32_t              pad0;     /* 0x44 */
     int64_t               code[2];  /* 0x48 */
 } sky_exc_request_t;                /* 0x58 = 88 bytes */
+
+/*
+ * EXCEPTION_IDENTITY_PROTECTED 行为下的请求（mach_exception_raise_identity_protected）：
+ *   head(24) + body(4) + task_id_token desc(12, name@0x1C) + NDR(8)
+ *   + thread_id(8 @0x30) + exception(4 @0x38) + codeCnt(4 @0x3C) + code[2](16 @0x40) = 80 字节
+ * 与默认行为不同：消息里没有 thread/task 端口，只有 thread_id，需要用 task_threads 反查线程端口。
+ */
+typedef struct {
+    sky_mach_msg_header_t head;      /* 0x00 */
+    uint32_t              body_count;/* 0x18 */
+    sky_msg_port_desc_t   task_token;/* 0x1C */
+    sky_ndr_t             ndr;       /* 0x28 */
+    uint64_t              thread_id; /* 0x30 */
+    int32_t               exception; /* 0x38 */
+    uint32_t              codeCnt;   /* 0x3C */
+    int64_t               code[2];   /* 0x40 */
+} sky_exc_prot_req_t;                /* 0x50 = 80 bytes */
 
 /* MIG 回复：__Reply__mach_exception_raise_t = head(24) + NDR(8) + retCode(4) */
 typedef struct {

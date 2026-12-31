@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include "sky_mach.h"
 
-#define SKY_VER          "1.3.56-ios"
+#define SKY_VER          "1.3.57-ios"
 #define SKY_FRESH_TOL    0.05f
 #define SKY_BIND_MAX     32
 #define SKY_MAXLD        4096

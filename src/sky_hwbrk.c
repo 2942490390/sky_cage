@@ -169,6 +169,7 @@ static SkyHookEnv  *g_env = NULL;
 static mach_port_t  g_exc_port = MACH_PORT_NULL;
 static volatile int g_exc_ready = 0;
 static volatile int g_exc_starting = 0;
+static volatile int g_exc_mode = 0;   /* 0=task/EXCEPTION_DEFAULT 1=task/IDENTITY_PROTECTED 2=thread-level */
 static volatile int g_stop_flag = 0;
 static pthread_t    g_exc_thread;
 static pthread_t    g_watch_thread;
@@ -196,6 +197,7 @@ static volatile int  g_probe_timeout = 0;   /* 探测超时后不再自动重试
 static int           g_probe_tries = 0;
 static uint64_t      g_probe_last_try = 0;
 static char          g_diag[128] = "init";
+static char          g_imginfo[128] = "img: -";
 
 static void write_state(SkyHookEnv *env);
 
@@ -336,6 +338,12 @@ static int apply_slots_all(SkyHookEnv *env, const uint64_t sites[SKY_HW_SLOTS], 
         thread_t th = threads[i];
         uint64_t tid = tid_of_port(th);
         if (is_own_thread(tid, th)) { port_dealloc(th); continue; }
+
+        /* 任务级异常端口被拒时退化到逐线程注册：新线程在这里补装 */
+        if (g_exc_mode == 2 && g_exc_port) {
+            thread_set_exception_ports(th, EXC_MASK_BREAKPOINT, g_exc_port,
+                                       EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, THREAD_STATE_NONE);
+        }
 
         arm_debug_state64_t dbg;
         mach_msg_type_number_t dcnt = ARM_DEBUG_STATE64_COUNT;
@@ -875,6 +883,25 @@ static void probe_tick(SkyHookEnv *env)
 
 /* ============================================================== Mach 异常服务线程 */
 
+/* EXCEPTION_IDENTITY_PROTECTED 消息只有 thread_id：在 task_threads 里按 tid 反查线程端口 */
+static thread_t thread_port_by_id(uint64_t tid)
+{
+    thread_t *threads = NULL;
+    mach_msg_type_number_t cnt = 0;
+    thread_t found = MACH_PORT_NULL;
+    if (task_threads(mach_task_self(), &threads, &cnt) != KERN_SUCCESS || !threads) {
+        return MACH_PORT_NULL;
+    }
+    for (mach_msg_type_number_t i = 0; i < cnt; i++) {
+        thread_t t = threads[i];
+        if (found == MACH_PORT_NULL && tid_of_port(t) == tid) found = t;
+        else port_dealloc(t);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)threads,
+                  (vm_size_t)(cnt * sizeof(thread_t)));
+    return found;
+}
+
 static void *exc_server_thread(void *arg)
 {
     (void)arg;
@@ -890,8 +917,26 @@ static void *exc_server_thread(void *arg)
             continue;
         }
         SkyHookEnv *env = g_env;
-        thread_t th = (thread_t)req.thread.name;
-        thread_t task_port = (thread_t)req.task.name;
+        thread_t th = MACH_PORT_NULL;
+        thread_t task_port = MACH_PORT_NULL;
+        int32_t exc_type = 0;
+        int msg_ok = 0;
+
+        if (g_exc_mode == 1) {
+            /* identity_protected：消息里只有 thread_id + task_id_token 端口，没有 thread 端口 */
+            const sky_exc_prot_req_t *pr = (const sky_exc_prot_req_t *)&req;
+            exc_type = pr->exception;
+            task_port = (thread_t)pr->task_token.name;
+            if (exc_type == EXC_BREAKPOINT) {
+                th = thread_port_by_id(pr->thread_id);
+                msg_ok = (th != MACH_PORT_NULL);
+            }
+        } else {
+            th = (thread_t)req.thread.name;
+            task_port = (thread_t)req.task.name;
+            exc_type = req.exception;
+            msg_ok = (req.head.msgh_id == SKY_EXC_MSG_ID && exc_type == EXC_BREAKPOINT);
+        }
 
         if (!env || !env->state || env->state->stopping) {
             send_exc_reply(&req, KERN_FAILURE);
@@ -900,7 +945,7 @@ static void *exc_server_thread(void *arg)
             continue;
         }
         env->state->exc_received++;
-        if (req.head.msgh_id != SKY_EXC_MSG_ID || req.exception != EXC_BREAKPOINT) {
+        if (!msg_ok) {
             env->state->exc_unhandled++;
             send_exc_reply(&req, KERN_FAILURE);
             port_dealloc(th);
@@ -920,8 +965,8 @@ static void *exc_server_thread(void *arg)
 
         SkyRegs regs;
         regs_from_state(&s64, &regs);
-        regs.thread_port = req.thread.name;
-        regs.exception = req.exception;
+        regs.thread_port = (uint32_t)req.thread.name;
+        regs.exception = exc_type;
 
         uint64_t tid = tid_of_port(th);
         uint64_t key = tid ? tid : (uint64_t)req.thread.name;
@@ -981,40 +1026,109 @@ static void *exc_server_thread(void *arg)
     return NULL;
 }
 
+static void exc_clear_ports(void)
+{
+    if (g_exc_mode == 2) {
+        thread_t *threads = NULL;
+        mach_msg_type_number_t cnt = 0;
+        if (task_threads(mach_task_self(), &threads, &cnt) == KERN_SUCCESS && threads) {
+            for (mach_msg_type_number_t i = 0; i < cnt; i++) {
+                thread_set_exception_ports(threads[i], EXC_MASK_BREAKPOINT, MACH_PORT_NULL,
+                                           EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+                port_dealloc(threads[i]);
+            }
+            vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)threads,
+                          (vm_size_t)(cnt * sizeof(thread_t)));
+        }
+    } else {
+        task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT, MACH_PORT_NULL,
+                                 EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+    }
+}
+
 static int ensure_exc_port(void)
 {
     if (g_exc_ready) return 1;
     if (g_exc_starting) return 0;
     g_exc_starting = 1;
     mach_port_t port = MACH_PORT_NULL;
-    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS) {
+    kern_return_t ka = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port);
+    if (ka != KERN_SUCCESS) {
+        snprintf(g_diag, sizeof(g_diag), "exc FAIL: port_allocate kr=%d", (int)ka);
         g_exc_starting = 0;
         return 0;
     }
-    if (mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
+    kern_return_t ki = mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND);
+    if (ki != KERN_SUCCESS) {
+        snprintf(g_diag, sizeof(g_diag), "exc FAIL: insert_right kr=%d", (int)ki);
         mach_port_destroy(mach_task_self(), port);
         g_exc_starting = 0;
         return 0;
     }
-    if (task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT, port,
-                                 EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES, THREAD_STATE_NONE) != KERN_SUCCESS) {
-        mach_port_destroy(mach_task_self(), port);
-        g_exc_starting = 0;
-        return 0;
+
+    int mode = -1;
+    kern_return_t ks = task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT, port,
+                                                EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES,
+                                                THREAD_STATE_NONE);
+    if (ks == KERN_SUCCESS) {
+        mode = 0;
+    } else {
+        /* 回退 1：IDENTITY_PROTECTED（hardened IPC 策略下允许的 behavior） */
+        kern_return_t kp = task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT, port,
+                                                    EXCEPTION_IDENTITY_PROTECTED | MACH_EXCEPTION_CODES,
+                                                    THREAD_STATE_NONE);
+        if (kp == KERN_SUCCESS) {
+            mode = 1;
+        } else {
+            /* 回退 2：任务级被拒 → 逐线程注册（新线程由 apply_slots_all 补装） */
+            thread_t *threads = NULL;
+            mach_msg_type_number_t cnt = 0, i;
+            int tn = 0, ok = 0;
+            if (task_threads(mach_task_self(), &threads, &cnt) == KERN_SUCCESS && threads) {
+                for (i = 0; i < cnt; i++) {
+                    thread_t t = threads[i];
+                    tn++;
+                    if (thread_set_exception_ports(t, EXC_MASK_BREAKPOINT, port,
+                                                   EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES,
+                                                   THREAD_STATE_NONE) == KERN_SUCCESS) ok++;
+                    port_dealloc(t);
+                }
+                vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)threads,
+                              (vm_size_t)(cnt * sizeof(thread_t)));
+            }
+            if (ok > 0) {
+                mode = 2;
+                snprintf(g_diag, sizeof(g_diag), "exc thread-level %d/%d (task=%d prot=%d)",
+                         ok, tn, (int)ks, (int)kp);
+            } else {
+                snprintf(g_diag, sizeof(g_diag), "exc FAIL: task_set=%d prot_set=%d thr=0/%d",
+                         (int)ks, (int)kp, tn);
+                mach_port_destroy(mach_task_self(), port);
+                g_exc_starting = 0;
+                return 0;
+            }
+        }
     }
+
     g_exc_port = port;
+    g_exc_mode = mode;
     g_exc_ready = 1;
     if (g_env && g_env->state) g_env->state->exc_ready = 1;
     if (pthread_create(&g_exc_thread, NULL, exc_server_thread, NULL) != 0) {
-        task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT, MACH_PORT_NULL,
-                                 EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+        exc_clear_ports();
+        mach_port_destroy(mach_task_self(), port);
         g_exc_port = MACH_PORT_NULL;
         g_exc_ready = 0;
+        g_exc_mode = 0;
         g_exc_starting = 0;
+        if (g_env && g_env->state) g_env->state->exc_ready = 0;
+        snprintf(g_diag, sizeof(g_diag), "exc FAIL: pthread_create");
         return 0;
     }
     pthread_detach(g_exc_thread);
     g_exc_starting = 0;
+    if (mode == 0) snprintf(g_diag, sizeof(g_diag), "exc ok: task/EXCEPTION_DEFAULT");
+    else if (mode == 1) snprintf(g_diag, sizeof(g_diag), "exc ok: task/IDENTITY_PROTECTED");
     return 1;
 }
 
@@ -1124,6 +1238,15 @@ uint64_t sky_resolve_site(const SkyCfg *cfg, uint64_t *image_base_out)
         else if (prefix) base = prefix;
         else if (biggest && biggest_sz >= 0x1800000ULL) base = biggest;   /* >24MB __TEXT 的最大镜像 */
     }
+    const char *pick = "none";
+    if (base) {
+        if (exact && base == exact) pick = "name";
+        else if (gold && base == gold) pick = "gold";
+        else if (prefix && base == prefix) pick = "prefix";
+        else pick = "big";
+    }
+    snprintf(g_imginfo, sizeof(g_imginfo), "img n=%u pick=%s base=%llX auto=%d",
+             (unsigned)n, pick, (unsigned long long)base, (int)cfg->auto_site);
     if (image_base_out) *image_base_out = base;
     if (!base) return 0;
 
@@ -1194,6 +1317,7 @@ static void *watchdog_thread(void *arg)
 {
     SkyHookEnv *env = (SkyHookEnv *)arg;
     g_watch_tid = cur_tid();
+    snprintf(g_diag, sizeof(g_diag), "watchdog running");
     uint64_t gen = 0;
     uint64_t last_state = 0;
     char stop_path[560];
@@ -1308,6 +1432,13 @@ int sky_hwbrk_arm_all(SkyHookEnv *env)
     return ok > 0;
 }
 
+const char *sky_hwbrk_diag(void)
+{
+    static char buf[300];
+    snprintf(buf, sizeof(buf), "%s\n%s", g_imginfo, g_diag);
+    return buf;
+}
+
 int sky_hwbrk_start(SkyHookEnv *env)
 {
     if (!env || !env->cfg || !env->state) return 0;
@@ -1338,6 +1469,9 @@ int sky_hwbrk_start(SkyHookEnv *env)
     if (env->site_addr && env->cfg->auto_site && !site_looks_valid(env->site_addr)) {
         env->site_addr = 0;   /* 显式 SITE_RVA 与当前二进制不符 → 自动探测 */
     }
+    snprintf(g_diag, sizeof(g_diag), "start site=%llX base=%llX auto=%d",
+             (unsigned long long)env->site_addr, (unsigned long long)env->image_base,
+             (int)env->cfg->auto_site);
     if (env->site_addr) {
         if (ensure_exc_port()) {
             if (env->cfg->anti_detect) sky_rebind_exception_ports(1);
@@ -1371,10 +1505,11 @@ void sky_hwbrk_stop(void)
         g_probe_transition = 0;
     }
     if (g_exc_ready) {
-        task_set_exception_ports(mach_task_self(), EXC_MASK_BREAKPOINT,
-                                 MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+        exc_clear_ports();
         sky_rebind_exception_ports(0);
         g_exc_ready = 0;
+        g_exc_mode = 0;
+        if (env->state) env->state->exc_ready = 0;
     }
     env->state->armed = 0;
 }

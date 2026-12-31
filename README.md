@@ -1,6 +1,6 @@
 # sky_cage (iOS dylib)
 
-基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS dylib 插件（当前版本 **v1.3.56-ios**，内置对 `Sky-iOS-Gold` 的自动站点探测，并修复了 MH_DYLIB slide 寻址导致的 `armed=0` 问题，见 §5.3 / §5.4）。
+基于 [sangjie-stack/sky_cage](https://github.com/sangjie-stack/sky_cage)（PC 版 `sky_placehook` v1.3.54）的**零字节硬件断点**原理移植的 iOS dylib 插件（当前版本 **v1.3.57-ios**，内置对 `Sky-iOS-Gold` 的自动站点探测，修复了 MH_DYLIB slide 寻址，并针对 `ex=0`（异常端口注册失败）加入三级回退与面板实时诊断，见 §5.3 / §5.4 / §5.5）。
 
 > **仅限学习与安全研究用途。** 请勿用于盈利、作弊或破坏其他玩家的游戏体验；使用产生的一切后果由使用者自负。本项目与上游作者及游戏厂商无隶属关系。
 
@@ -90,7 +90,7 @@ make verify    # 校验 Mach-O 头、Load Commands、构造入口
 构建结果（本仓库已附带，可直接取用；两个切片均已 **ad-hoc 代码签名**）：
 
 ```text
-FAT dylib: sky_cage.dylib (2 slices, 238523 bytes)
+FAT dylib: sky_cage.dylib (2 slices, 271419 bytes)
   arm64:  cputype=0x100000c subtype=0x0 install_name=@rpath/sky_cage.dylib min_ios=14.0.0
           constructor=True sig=ad-hoc(sky_cage.dylib, 26 pages, 106496B)
   arm64e: cputype=0x100000c subtype=0x2 install_name=@rpath/sky_cage.dylib min_ios=14.0.0
@@ -178,7 +178,7 @@ dylib 注入后在游戏画面左上角显示绿色圆角悬浮球「SC」：
   - `保存`：把当前参数写入 `placehook.cfg`（随后热重载生效）；
   - `重置`：恢复 `SCALE=1`、旋转与位移全 0；
   - `隐藏`：收起面板（悬浮球仍在，可再次点击展开）；
-- 状态行每 0.5s 刷新 `arm=armed hit=hits ap=applied thr=armed_threads f=arm_fails c=候选数 ex=异常端口就绪`（v1.3.56 起把探测关键状态直接显示在面板上，不用再翻状态文件）；
+- 状态行每 0.5s 刷新 `arm=armed hit=hits ap=applied thr=armed_threads f=arm_fails c=候选数 ex=异常端口就绪`；v1.3.57 起面板底部新增**诊断行**，实时显示 `img n=.. pick=.. base=.. auto=..` 与 `exc ok:.. / exc FAIL:..`、`probe on: cand=..`、`locked: rva=.. name=..`；
 - 与已验证的 iOS Sky 悬浮窗方案一致：**不新建 UIWindow**，而是定位游戏当前 `keyWindow`（Scene 前台激活 → `isKeyWindow` → `windowLevel == Normal` 回退），把圆形按钮与面板 `addSubview` 到宿主窗口，并每 0.5s `bringSubviewToFront` 保持置顶；
 - 关于 0.5s 定时器：**悬浮球/窗口首次显示不依赖它**（由 `ui_init_thread` 等到 UIKit 就绪后经主队列 `build_ui` 直接挂载）；定时器只用于宿主切换场景/重建窗口时自动重新挂载与置顶，单次开销仅一次主线程轻量比较；
 - 若界面未出现，可查看同目录 `placehook_ui.txt`（记录 UI 初始化每一步状态）与 `placehook_state.txt` 中的 `ui=` 字段；
@@ -292,6 +292,28 @@ Windows 原版 vs iOS 版的关键差异（为什么不能照搬）：
 
 因此 iOS 版多出两个 Windows 没有的环节：**slide 换算**与**运行期站点/对象布局探测**；前者是本次 `armed=0` 的直接原因，后者依赖真机放置预览时的实际命中采样。
 
+### 5.5 v1.3.57：`ex=0` 的含义、异常端口注册的三级回退与面板诊断
+
+真机 v1.3.56 截图：`arm=0 hit=0 ap=0 thr=0 f=0 c=0 ex=0`。`ex` 是 `state->exc_ready`，为 0 说明 `ensure_exc_port()` 从未成功，后续扫描/武装自然全部为 0。`ensure_exc_port()` 依次做四步：`mach_port_allocate` → `mach_port_insert_right` → `task_set_exception_ports` → `pthread_create`。任一步失败现在都会把返回码写进面板诊断行：
+
+- `exc FAIL: port_allocate kr=..` / `exc FAIL: insert_right kr=..`：创建接收端口失败；
+- `exc FAIL: task_set=.. prot_set=.. thr=0/N`：任务级端口两种 behavior 均被拒、线程级也全部失败（kr 为内核返回码，如 `9=KERN_DENIED`、`4=KERN_INVALID_ARGUMENT`、`5=KERN_FAILURE`、`-301=KERN_NO_ACCESS`）；
+- `exc FAIL: pthread_create`：异常服务线程创建失败。
+
+**三级回退（v1.3.57）**：
+
+1. 首选 `task_set_exception_ports(EXC_MASK_BREAKPOINT, port, EXCEPTION_DEFAULT|MACH_EXCEPTION_CODES, THREAD_STATE_NONE)` —— 与 KSCrash 等 crash reporter 相同的标准做法；消息格式 `mach_exception_raise`（含 thread/task 端口描述符）。
+2. 若被策略拒绝，改用 **`EXCEPTION_IDENTITY_PROTECTED|MACH_EXCEPTION_CODES`** —— 这是 XNU 在 hardened IPC 策略下明确允许的 behavior（`behavior_is_identity_protected` 只放行 `EXCEPTION_STATE / EXCEPTION_IDENTITY_PROTECTED / EXCEPTION_STATE_IDENTITY_PROTECTED`）。该模式的请求为 80 字节 `mach_exception_raise_identity_protected`：`head(24)+body(4)+task_id_token desc(12)+NDR(8)+thread_id(8@0x30)+exception(4@0x38)+codeCnt(4@0x3C)+code[2](16@0x40)`，没有 thread 端口，异常线程用 `task_threads + thread_info` 按 `thread_id` 反查线程端口后再 `thread_get_state/set_state`（已加入 `tests/abi_check.c` 编译期断言）。
+3. 若任务级仍失败，**退化为逐线程注册** `thread_set_exception_ports(th, EXC_MASK_BREAKPOINT, port, EXCEPTION_DEFAULT|MACH_EXCEPTION_CODES, NONE)`：`ensure_exc_port` 先对现有线程逐个注册，之后每次 `apply_slots_all`（每 300ms 与探测换组）给新线程补装。
+
+配套诊断：
+
+- `sky_resolve_site()` 每次解析后写入 `img n=<镜像数> pick=name|gold|prefix|big|none base=<hex> auto=<0|1>`，一眼看出镜像是否选中、是否退化为最大镜像、`AUTO_SITE` 是否被配置成 0；
+- `sky_hwbrk_start()` 写 `start site=.. base=.. auto=..`；看门狗启动写 `watchdog running`；看门狗重试写 `waiting game image (try N)` / `exc port not ready (try N)`；探测成功写 `probe on: cand=N rva0=.. thr=.. fail=..`；锁定写 `locked: rva=.. name='..' hits=..`；超时写 `probe timeout: ...`；
+- 这些文字同时写入 `placehook_state.txt` 的 `diag='...'` 行，并显示在面板底部诊断行（UILabel numberOfLines=2）。
+
+为什么与 Windows 原版不同：Windows 上 `AddVectoredExceptionHandler` 是进程内注册、无端口/策略概念，也不涉及 `MH_DYLIB`/ASLR；iOS 必须通过 Mach 异常端口接管 `EXC_BREAKPOINT`，这一步受任务 IPC 策略与端口权限约束，所以需要上述回退与显式诊断。
+
 ## 6. 测试与验证结果
 
 ```text
@@ -308,9 +330,9 @@ test_sky_cage: 46 passed, 0 failed
 
 $ make verify
 VERIFY OK: 真实 iOS Mach-O dylib，架构/安装名/最低系统/构造入口/签名页哈希均符合预期
-  arm64:  ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=61
-  arm64e: ... constructor=True sig=ad-hoc(..., 26 pages, 106496B) imports=61
-  # 61 个导入符号已对照 iPhoneOS 14.5 / 18.6 SDK tbd 全量核对，全部真实存在
+  arm64:  ... constructor=True sig=ad-hoc(..., 30 pages, 122880B) imports=62
+  arm64e: ... constructor=True sig=ad-hoc(..., 30 pages, 122880B) imports=62
+  # 62 个导入符号已对照 iPhoneOS 14.5 / 18.6 SDK tbd 全量核对，全部真实存在（新增 _thread_set_exception_ports）
   # 用与固件完全相同的判定条件对 Sky-iOS-Gold 做 C 版扫描复验：命中 23 个 setter 候选站点
   # v1.3.56：模拟 MH_DYLIB 非零 slide（base=0x104a00000）复验 image_text_range：
   #   runtime_text = base+0x4000，扫描候选 = 23（与静态分析 RVA 一致）

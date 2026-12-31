@@ -96,6 +96,7 @@ ALLOWED_UNDEFS = {
     '_vm_write',
     '_vsnprintf',
     'dyld_stub_binder',
+    '_thread_set_exception_ports',
 }
 
 

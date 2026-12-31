@@ -20,6 +20,12 @@ _Static_assert(offsetof(sky_exc_request_t, exception) == 0x3C, "exception @0x3C"
 _Static_assert(offsetof(sky_exc_request_t, code) == 0x48, "code[2] @0x48");
 _Static_assert(sizeof(sky_exc_request_t) == 88, "exception request must be 88 bytes");
 _Static_assert(sizeof(sky_exc_reply_t) == 36, "exception reply must be 36 bytes");
+/* EXCEPTION_IDENTITY_PROTECTED 请求（mach_exception_raise_identity_protected） */
+_Static_assert(sizeof(sky_exc_prot_req_t) == 80, "protected request must be 80 bytes");
+_Static_assert(offsetof(sky_exc_prot_req_t, task_token) == 0x1C, "task token desc @0x1C");
+_Static_assert(offsetof(sky_exc_prot_req_t, thread_id) == 0x30, "thread_id @0x30");
+_Static_assert(offsetof(sky_exc_prot_req_t, exception) == 0x38, "exception @0x38");
+_Static_assert(offsetof(sky_exc_prot_req_t, code) == 0x40, "code[2] @0x40");
 _Static_assert(sizeof(sky_thread_ident_info_t) == 24, "thread_identifier_info must be 24 bytes");
 _Static_assert(sizeof(struct timeval) == 16, "Darwin timeval must be 16 bytes");
 _Static_assert(sizeof(arm_thread_state64_t) == 272, "arm_thread_state64 must be 272 bytes");

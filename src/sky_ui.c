@@ -19,6 +19,7 @@
 #include <stdarg.h>
 #include "sky_entry.h"
 #include "sky_config.h"
+#include "sky_hwbrk.h"
 #include "sky_ui.h"
 #include "sky_libc.h"
 
@@ -127,6 +128,7 @@ static id g_window = NULL;
 static id g_ball = NULL;
 static id g_panel = NULL;
 static id g_status = NULL;
+static id g_diag_label = NULL;
 static id g_controller = NULL;
 static id g_val_label[SKY_SLIDER_N];
 static id g_pan_ball = NULL;
@@ -443,8 +445,15 @@ static void build_ui(void *unused)
     vmsg1(g_panel, "addSubview:", hdr);
 
     /* 状态行 */
-    g_status = make_label("armed=0 hits=0 applied=0", 10, 48, pw - 20, 30, 11.0);
+    g_status = make_label("arm=0 hit=0 ap=0 thr=0 f=0 c=0 ex=0", 10, 48, pw - 20, 30, 11.0);
     vmsg1(g_panel, "addSubview:", g_status);
+
+    /* 诊断行（第二行）：镜像解析结果 + 异常端口注册失败步骤与返回码 */
+    g_diag_label = make_label("diag", 8, 468, pw - 16, 36, 9.0);
+    if (g_diag_label) {
+        vmsg_i(g_diag_label, "setNumberOfLines:", 2L);
+        vmsg1(g_panel, "addSubview:", g_diag_label);
+    }
 
     /* ENABLED 开关 */
     id en_lb = make_label("ENABLED", 12, 82, 120, 26, 13.0);
@@ -525,6 +534,7 @@ static void refresh_status(void *unused)
              (unsigned long long)st->applied, (unsigned long long)st->armed_threads,
              (unsigned long long)st->arm_fails, (int)st->cand_n, (int)st->exc_ready);
     vmsg1(g_status, "setText:", str(buf));
+    if (g_diag_label) vmsg1(g_diag_label, "setText:", str(sky_hwbrk_diag()));
 }
 
 static void *status_thread(void *arg)
